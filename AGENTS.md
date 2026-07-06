@@ -40,8 +40,11 @@ Smoke test commands are in `README.md`. The front-end deck auto-detects the engi
 
 ## Invariants — do not regress these
 
-1. **Writes are gated**: any non-GET tool gets `permission: "approval"` at ingestion.
-   (Approval *enforcement* is not built yet — see Next steps.)
+1. **Writes are gated AND enforced**: any non-GET tool gets `permission: "approval"` at
+   ingestion, and the runtime pauses the run (`status: held`, conversation persisted in
+   `runs.messages`) the first time the model requests one. `/runs/{id}/approve` resumes the
+   loop with the gate open for that run; `/runs/{id}/deny` feeds the model an
+   operator-denied tool result. The verdict itself is audited.
 2. **The model never sees credentials.** Secrets belong in the executor (`_execute`), injected
    per-request. There is no code path that puts a key into a prompt; keep it that way.
 3. **Audit before action**: `_audit()` commits the `call` event before the HTTP request fires.
@@ -53,7 +56,11 @@ Smoke test commands are in `README.md`. The front-end deck auto-detects the engi
 ## Conventions
 
 - Python 3.13, FastAPI + Pydantic v2 + SQLAlchemy 2 async. No ORM migrations yet —
-  `create_all` on startup; introduce Alembic before any schema change that must preserve data.
+  `create_all` on startup (held-run columns were added by hand with ALTER TABLE; introduce
+  Alembic before the next schema change).
+- Known model-quality quirk (qwen2.5:7b): on resumed runs it may retry already-refunded
+  payments (harmless 409s) and sometimes exhausts the step budget before writing its
+  summary — prompt tuning TODO, not a runtime bug.
 - Keep modules aligned to the scope components above; if a module grows past ~300 lines,
   split it rather than blending responsibilities (these boundaries are the future
   service-extraction seams).
@@ -62,8 +69,7 @@ Smoke test commands are in `README.md`. The front-end deck auto-detects the engi
 
 ## Next steps (Phase order)
 
-1. Approval enforcement: `approval` tools pause the run (`status: held`) until a human
-   confirms via a new `/runs/{id}/approve` endpoint; deck already has approval UI language.
+1. ~~Approval enforcement~~ DONE 2026-07-06 (deck shows the held card with Approve/Deny).
 2. SSE streaming of run steps so the deck canvas animates in real time (it currently
    animates post-hoc from the completed run).
 3. Vault: encrypted credential storage keyed per system; executor injects auth headers.

@@ -64,6 +64,11 @@ class Run(Base):
     status: Mapped[str] = mapped_column(String(20), default="running")  # running|filed|failed|held
     summary: Mapped[str] = mapped_column(Text, default="")
     steps: Mapped[list] = mapped_column(JSON, default=list)
+    # held-run state: the conversation is persisted so approval can resume it
+    messages: Mapped[list] = mapped_column(JSON, default=list)
+    pending: Mapped[list] = mapped_column(JSON, default=list)  # tool calls awaiting a human
+    approval_granted: Mapped[bool] = mapped_column(default=False)
+    denied: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 

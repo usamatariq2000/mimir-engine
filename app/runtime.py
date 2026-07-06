@@ -100,8 +100,52 @@ async def run_intent(db: AsyncSession, intent: str) -> Run:
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": intent},
     ]
+    return await _continue_loop(db, run, messages)
+
+
+def _serialize_calls(tool_calls) -> list[dict]:
+    return [
+        {
+            "id": c.id,
+            "type": "function",
+            "function": {"name": c.function.name, "arguments": c.function.arguments or "{}"},
+        }
+        for c in tool_calls
+    ]
+
+
+async def _run_call(
+    db: AsyncSession, run: Run, call: dict, by_name: dict, systems: dict, steps: list[dict]
+) -> dict:
+    """Execute one (serialized) tool call and record the step."""
+    tool = by_name.get(call["function"]["name"])
+    if tool is None:
+        return {"error": f"unknown tool {call['function']['name']}"}
+    await _audit(db, run.id, "tool_selected", {"tool": tool.name})
+    try:
+        args = json.loads(call["function"]["arguments"])
+    except json.JSONDecodeError:
+        args = {}
+    result = await _execute(db, run.id, tool, systems[tool.system_id], args)
+    steps.append(
+        {
+            "tool": tool.name,
+            "system": systems[tool.system_id].name,
+            "status": result.get("status"),
+            "ms": result.get("ms"),
+        }
+    )
+    return result
+
+
+async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict]) -> Run:
+    """The agent loop. Pauses (status=held) the first time the model asks for
+    an approval-gated tool; /runs/{id}/approve resumes it from here."""
+    tools = (await db.execute(select(Tool))).scalars().all()
+    systems = {s.id: s for s in (await db.execute(select(System))).scalars().all()}
+    by_name = {t.name: t for t in tools}
     openai_tools = [_to_openai_tool(t) for t in tools]
-    steps: list[dict] = []
+    steps: list[dict] = list(run.steps or [])
 
     for _ in range(settings.max_agent_steps):
         msg = await llm.complete_with_tools(messages, openai_tools, temperature=0.1)
@@ -110,40 +154,96 @@ async def run_intent(db: AsyncSession, intent: str) -> Run:
             run.summary = (msg.content or "").strip()
             break
 
-        messages.append(
-            {"role": "assistant", "content": msg.content or "", "tool_calls": msg.tool_calls}
-        )
-        for call in msg.tool_calls:
-            tool = by_name.get(call.function.name)
-            if tool is None:
-                result = {"error": f"unknown tool {call.function.name}"}
-            else:
-                await _audit(db, run.id, "tool_selected", {"tool": tool.name})
-                try:
-                    args = json.loads(call.function.arguments or "{}")
-                except json.JSONDecodeError:
-                    args = {}
-                result = await _execute(db, run.id, tool, systems[tool.system_id], args)
-                steps.append(
-                    {
-                        "tool": tool.name,
-                        "system": systems[tool.system_id].name,
-                        "status": result.get("status"),
-                        "ms": result.get("ms"),
-                    }
-                )
-            messages.append(
+        calls = _serialize_calls(msg.tool_calls)
+        messages.append({"role": "assistant", "content": msg.content or "", "tool_calls": calls})
+
+        needs_approval = [
+            c
+            for c in calls
+            if by_name.get(c["function"]["name"])
+            and by_name[c["function"]["name"]].permission == "approval"
+        ]
+
+        # ── The gate. Sensitive actions wait for a human. ──
+        if needs_approval and not run.approval_granted and not run.denied:
+            run.status = "held"
+            run.messages = messages
+            run.pending = [
                 {
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "content": json.dumps(result)[:4000],
+                    "id": c["id"],
+                    "tool": c["function"]["name"],
+                    "args": c["function"]["arguments"],
+                    "system": systems[by_name[c["function"]["name"]].system_id].name,
                 }
+                for c in needs_approval
+            ]
+            run.steps = steps
+            await db.commit()
+            await _audit(db, run.id, "held", {"pending": [p["tool"] for p in run.pending]})
+            return run
+
+        for call in calls:
+            gated = (
+                by_name.get(call["function"]["name"])
+                and by_name[call["function"]["name"]].permission == "approval"
+            )
+            if gated and run.denied:
+                result = {"denied": True, "note": "Operator denied this action. Do not retry it."}
+            else:
+                result = await _run_call(db, run, call, by_name, systems, steps)
+            messages.append(
+                {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)[:4000]}
             )
     else:
         run.summary = run.summary or "Step budget exhausted before completion."
 
     run.steps = steps
+    run.messages = []  # conversation no longer needed once filed
+    run.pending = []
     run.status = "filed"
     await db.commit()
     await _audit(db, run.id, "verdict", {"summary": run.summary, "steps": len(steps)})
     return run
+
+
+async def resolve_approval(db: AsyncSession, run: Run, approved: bool, operator: str = "operator") -> Run:
+    """Human verdict on a held run. The approval itself is audited, then the
+    loop resumes with the gate opened (or the actions marked denied)."""
+    if run.status != "held":
+        return run
+
+    await _audit(
+        db,
+        run.id,
+        "approval" if approved else "denial",
+        {"by": operator, "pending": [p["tool"] for p in (run.pending or [])]},
+    )
+    messages = list(run.messages or [])
+    run.approval_granted = approved
+    run.denied = not approved
+    run.status = "running"
+    run.pending = []
+    await db.commit()
+
+    # Re-play the held assistant turn's calls now that the gate has a verdict:
+    # the last message is the assistant turn whose calls were never answered.
+    steps: list[dict] = list(run.steps or [])
+    tools = (await db.execute(select(Tool))).scalars().all()
+    systems = {s.id: s for s in (await db.execute(select(System))).scalars().all()}
+    by_name = {t.name: t for t in tools}
+    last = messages[-1]
+    for call in last.get("tool_calls", []):
+        gated = (
+            by_name.get(call["function"]["name"])
+            and by_name[call["function"]["name"]].permission == "approval"
+        )
+        if gated and not approved:
+            result = {"denied": True, "note": "Operator denied this action. Do not retry it."}
+        else:
+            result = await _run_call(db, run, call, by_name, systems, steps)
+        messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)[:4000]}
+        )
+    run.steps = steps
+    await db.commit()
+    return await _continue_loop(db, run, messages)

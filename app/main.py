@@ -20,7 +20,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from . import llm
 from .db import AuditEvent, Run, SessionLocal, System, Tool, init_db
 from .ingestion import evaluate_capabilities, ingest_spec
-from .runtime import run_intent
+from .runtime import resolve_approval, run_intent
+
+
+def _run_payload(run: Run) -> dict:
+    return {
+        "id": run.id,
+        "status": run.status,
+        "summary": run.summary,
+        "steps": run.steps,
+        "pending": run.pending or [],
+    }
 
 
 @asynccontextmanager
@@ -130,7 +140,29 @@ async def get_system(system_id: str, db: AsyncSession = Depends(get_db)):
 @app.post("/intents", status_code=201)
 async def post_intent(body: Intent, db: AsyncSession = Depends(get_db)):
     run = await run_intent(db, body.text)
-    return {"id": run.id, "status": run.status, "summary": run.summary, "steps": run.steps}
+    return _run_payload(run)
+
+
+@app.post("/runs/{run_id}/approve")
+async def approve_run(run_id: str, db: AsyncSession = Depends(get_db)):
+    run = await db.get(Run, run_id)
+    if run is None:
+        raise HTTPException(404, "unknown run")
+    if run.status != "held":
+        raise HTTPException(409, f"run is {run.status}, not held")
+    run = await resolve_approval(db, run, approved=True)
+    return _run_payload(run)
+
+
+@app.post("/runs/{run_id}/deny")
+async def deny_run(run_id: str, db: AsyncSession = Depends(get_db)):
+    run = await db.get(Run, run_id)
+    if run is None:
+        raise HTTPException(404, "unknown run")
+    if run.status != "held":
+        raise HTTPException(409, f"run is {run.status}, not held")
+    run = await resolve_approval(db, run, approved=False)
+    return _run_payload(run)
 
 
 @app.get("/runs")
