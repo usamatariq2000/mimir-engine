@@ -169,6 +169,7 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict], emit=
     by_name = {t.name: t for t in tools}
     openai_tools = [_to_openai_tool(t) for t in tools]
     steps: list[dict] = list(run.steps or [])
+    seen: dict[tuple, dict] = {}  # (tool, args) → result: small models love to repeat calls
 
     for _ in range(settings.max_agent_steps):
         await emit({"type": "thinking"})
@@ -212,10 +213,17 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict], emit=
                 by_name.get(call["function"]["name"])
                 and by_name[call["function"]["name"]].permission == "approval"
             )
+            key = (call["function"]["name"], call["function"]["arguments"])
             if gated and run.denied:
                 result = {"denied": True, "note": "Operator denied this action. Do not retry it."}
+            elif key in seen:
+                result = {
+                    "note": "REPEAT CALL — you already ran this exact call; result repeated below. Do not call it again.",
+                    "previous_result": seen[key],
+                }
             else:
                 result = await _run_call(db, run, call, by_name, systems, steps, emit)
+                seen[key] = result
             messages.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)[:4000]}
             )

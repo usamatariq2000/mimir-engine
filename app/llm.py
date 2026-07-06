@@ -15,6 +15,7 @@ def _kwargs() -> dict:
     kw: dict = {"model": settings.llm_model}
     if settings.llm_model.startswith("ollama/"):
         kw["api_base"] = settings.ollama_base_url
+        kw["keep_alive"] = "60m"  # keep the model resident between runs
     return kw
 
 
@@ -24,7 +25,7 @@ async def available() -> bool:
         await litellm.acompletion(
             messages=[{"role": "user", "content": "ping"}],
             max_tokens=4,
-            timeout=30,
+            timeout=90,  # cold model load can exceed 30s
             **_kwargs(),
         )
         return True

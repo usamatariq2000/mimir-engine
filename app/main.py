@@ -36,10 +36,34 @@ def _run_payload(run: Run) -> dict:
     }
 
 
+async def _keep_model_warm() -> None:
+    """Ollama unloads idle models; a cold reload costs ~20-60s and made the
+    deck think there was no model. Nudge it awake every 10 minutes."""
+    import httpx
+
+    from .config import settings
+
+    if not settings.llm_model.startswith("ollama/"):
+        return
+    model = settings.llm_model.split("/", 1)[1]
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=120) as client:
+                await client.post(
+                    f"{settings.ollama_base_url}/api/generate",
+                    json={"model": model, "prompt": "ok", "stream": False, "keep_alive": "60m"},
+                )
+        except Exception:
+            pass  # ollama down — probe stays honest, deck shows "no model"
+        await asyncio.sleep(600)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await init_db()
+    warmer = asyncio.create_task(_keep_model_warm())
     yield
+    warmer.cancel()
 
 
 app = FastAPI(title="Mimir Engine", version="0.1.0", lifespan=lifespan)
