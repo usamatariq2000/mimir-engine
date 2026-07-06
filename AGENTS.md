@@ -13,7 +13,8 @@ systems, with an append-only audit trail.
 | `app/db.py` | 7.3, 7.8 | SQLAlchemy async models: `systems`, `tools`, `runs`, `audit_events` (JSONB) |
 | `app/llm.py` | 7.5 | ALL model access goes through here (LiteLLM). Never call a provider SDK directly |
 | `app/ingestion.py` | 7.1, 7.2, 7.7 | OpenAPI spec → tool defs; capability evaluation (individual + joint + risks) with honest heuristic fallback when no model is reachable |
-| `app/knowledge.py` | 7.7 | RAG self-knowledge: Ollama embeddings (nomic-embed-text), chunk store, cosine retrieval, semantic router. Indexes Mimir's identity + every coupled system |
+| `app/knowledge.py` | 7.7 | RAG: embeddings, chunk store, scored retrieval, semantic router, GROUNDING HARNESS |
+| `app/self_knowledge.py` | 7.7 | The full self-knowledge corpus (~44 chunks): every frontend page/button/design feature + backend capability. Edit here, then POST /knowledge/reindex |
 | `app/runtime.py` | 7.5, 7.6, 7.8 | agent loop (tool-calling, max `max_agent_steps`), HTTP executor, audit writes |
 | `app/main.py` | — | FastAPI surface: `/health`, `/systems`, `/intents`(+`/stream`), `/runs` (+approve/deny/resolve-stream), `/audit` |
 | `sample_api/main.py` | — | Acme Commerce: the controlled dev target (orders/payments/tickets, reseeds on boot) |
@@ -97,6 +98,12 @@ void or spuriously calling tools.
   exemplar phrases. `meta` → answer from knowledge with NO tools in reach (kills the small
   model's tool-call compulsion on explain-questions); `action` → the normal agent loop.
   Zero extra LLM calls — reuses the embedding.
+- **Grounding harness (CODE, not prompt)**: `route()` returns meta/action/offtopic (offtopic
+  when a query matches neither exemplar set, floor 0.45). For meta questions, `grounded_context`
+  requires the top chunk to clear GROUNDING_FLOOR (0.58, calibrated: real questions score
+  0.68-0.74, off-topic 0.40-0.43). If ungrounded or offtopic, the runtime returns a
+  DETERMINISTIC `SAFE_UNKNOWN` string WITHOUT calling the model — a prompt can be ignored;
+  not calling the model cannot. Meta answers are constrained to retrieved chunks only.
 - Requires `ollama pull nomic-embed-text`. If embeddings are unreachable, retrieval falls
   back to keyword overlap and routing defaults to `action` — degrades honestly.
 - Production upgrade path: swap the Python cosine loop for **pgvector** (ANN index); same

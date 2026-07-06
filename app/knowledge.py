@@ -26,6 +26,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from .config import settings
 from .db import Base, System, Tool, _id
+from .self_knowledge import ALL_CHUNKS
 
 EMBED_MODEL = "ollama/nomic-embed-text"
 
@@ -42,25 +43,7 @@ class KnowledgeChunk(Base):
     embedding: Mapped[list] = mapped_column(JSON, default=list)
 
 
-# ── The identity card: Mimir explaining itself, in its own vocabulary. ────
-SELF_DOCS = [
-    "Mimir (this system) is an AI execution layer: it converts business software "
-    "(via their APIs) into TOOLS that an AI operator can execute. Users talk to "
-    "Mimir in plain language in the DECK (the command screen); Mimir selects tools, "
-    "executes real actions, and records everything.",
-    "Vocabulary: a TOOL is one executable capability generated from one API endpoint "
-    "(e.g. GET /orders becomes the tool get_orders). A SYSTEM is one coupled piece of "
-    "software (one API) — coupling a system means ingesting its spec and machining its "
-    "endpoints into tools. A RUN is one executed intent. HELD means a run is paused "
-    "waiting for the operator to approve a sensitive action.",
-    "Safety model: read-only tools run freely. Write/mutating tools are gated — the run "
-    "HOLDS until the human operator approves or denies in the deck. Every step lands in "
-    "an append-only AUDIT trail: intent, tool selection, call, response, verdict.",
-    "The MONITOR tab of the deck shows live system health (latency pings), the activity "
-    "ledger of past runs, and Mimir's learned knowledge (memories distilled from "
-    "conversations). The deck's canvas shows systems as nodes that light up while their "
-    "tools execute.",
-]
+SELF_DOCS = ALL_CHUNKS
 
 
 async def _embed(text: str) -> list[float]:
@@ -157,17 +140,57 @@ async def _exemplar_vectors(name: str, phrases: list[str]) -> list[list[float]]:
     return _route_cache[name]
 
 
+# Below this, a query resembles neither a question about Mimir nor an action
+# request — it is out of scope, and the harness refuses it.
+OFFTOPIC_FLOOR = 0.45
+
+
 async def route(query: str) -> str:
-    """'meta' → answer from knowledge, no tools. 'action' → the agent loop."""
+    """'meta' → knowledge answer (no tools). 'action' → agent loop.
+    'offtopic' → out of scope, caller returns the safe refusal."""
     try:
         q = await _embed(query)
         meta = await _exemplar_vectors("meta", META_EXEMPLARS)
         action = await _exemplar_vectors("action", ACTION_EXEMPLARS)
         meta_score = max(_cosine(q, v) for v in meta)
         action_score = max(_cosine(q, v) for v in action)
-        return "meta" if meta_score > action_score and meta_score > 0.55 else "action"
+        if max(meta_score, action_score) < OFFTOPIC_FLOOR:
+            return "offtopic"
+        return "meta" if meta_score >= action_score else "action"
     except Exception:
         return "action"  # embeddings down → default to the full agent
+
+
+# Grounding floor: the top chunk must clear this cosine score or we treat the
+# query as UNGROUNDED and refuse to answer from the model's imagination.
+# Calibrated empirically (see AGENTS.md); ~0.55 separates real matches from noise.
+GROUNDING_FLOOR = 0.58
+
+
+async def retrieve_scored(db: AsyncSession, query: str, k: int = 6) -> list[tuple[str, float]]:
+    """Chunks with their cosine scores, best first. Empty list if none embedded."""
+    chunks = (await db.execute(select(KnowledgeChunk))).scalars().all()
+    if not chunks:
+        return []
+    try:
+        q = await _embed(query)
+        scored = [(c.content, _cosine(q, c.embedding)) for c in chunks if c.embedding]
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return scored[:k]
+    except Exception:
+        return []
+
+
+async def grounded_context(db: AsyncSession, query: str, k: int = 5):
+    """The harness core. Returns (chunks, grounded). grounded is False when the
+    best match falls below the floor — the caller MUST then refuse rather than
+    let the model invent an answer. This is code, not a prompt instruction."""
+    scored = await retrieve_scored(db, query, k)
+    if not scored:
+        # embeddings unreachable → keyword fallback, conservatively ungrounded
+        return await retrieve(db, query, k), False
+    grounded = scored[0][1] >= GROUNDING_FLOOR
+    return [c for c, sc in scored if sc >= GROUNDING_FLOOR - 0.1], grounded
 
 
 async def retrieve(db: AsyncSession, query: str, k: int = 4) -> list[str]:

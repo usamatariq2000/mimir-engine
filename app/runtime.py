@@ -33,6 +33,20 @@ arguments — reuse its result. When finished, reply in PLAIN TEXT (no JSON):
 a short summary of what you did with concrete numbers. Never invent results —
 only report what tool calls returned."""
 
+SAFE_UNKNOWN = (
+    "I don't have that documented in my knowledge base, so I won't guess. "
+    "I can explain what Mimir is, how coupling systems / tools / runs / approvals work, "
+    "the deck and its controls, the Monitor tab, or the engine's capabilities — "
+    "or I can act on your systems if you tell me what you want done."
+)
+
+
+def _spawn_distill(run_id: str, text: str, reply: str) -> None:
+    import asyncio as _asyncio
+
+    _asyncio.create_task(_distill_memories(run_id, f"OPERATOR: {text}\nMIMIR: {reply}"))
+
+
 CONVERSE_PROMPT = """You are Mimir, an AI operator in an ongoing conversation with a human
 operator, able to execute real actions in their business systems through tools.
 
@@ -356,24 +370,49 @@ async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop
     await db.commit()
     await _audit(db, run.id, "intent", {"text": text, "session": session.id})
 
-    # Semantic router: meta-questions never enter the tool loop.
-    if await knowledge.route(text) == "meta":
-        await _audit(db, run.id, "routed", {"route": "meta"})
+    # ── Semantic router + GROUNDING HARNESS (code, not prompt) ──
+    route = await knowledge.route(text)
+    await _audit(db, run.id, "routed", {"route": route})
+
+    async def _safe_refusal() -> Run:
+        """Deterministic exit — the model is never asked, so it cannot invent."""
+        run.summary, run.status = SAFE_UNKNOWN, "filed"
+        run.messages = messages + [{"role": "assistant", "content": SAFE_UNKNOWN}]
+        await db.commit()
+        await _audit(db, run.id, "verdict", {"summary": SAFE_UNKNOWN, "steps": 0, "grounded": False})
+        await emit({"type": "filed", "run_id": run.id, "summary": SAFE_UNKNOWN})
+        return run
+
+    if route == "offtopic":
+        return await _safe_refusal()
+
+    if route == "meta":
+        # Retrieve with confidence. If nothing clears the floor we do NOT ask
+        # the model — refusing to call it cannot be overridden by a bad answer.
+        chunks, grounded = await knowledge.grounded_context(db, text)
+        if not grounded:
+            return await _safe_refusal()
+
         await emit({"type": "thinking"})
-        reply = _clean_summary(
-            await llm.complete(
-                messages
-                + [{"role": "system", "content": "Answer the operator's question in plain text "
-                    "using the knowledge above. Do not mention tools you would call."}],
-                temperature=0.2,
-                max_tokens=400,
-            )
-        )
+        grounded_msg = messages + [
+            {
+                "role": "system",
+                "content": "Answer ONLY from these documented facts about the system:\n"
+                + "\n".join(f"- {c}" for c in chunks)
+                + "\nAnswer in plain text. If the facts above do not fully cover the "
+                "question, say what you do know and that the rest is not documented. "
+                "Never invent features, buttons, or behavior.",
+            }
+        ]
+        reply = _clean_summary(await llm.complete(grounded_msg, temperature=0.2, max_tokens=400))
         run.summary, run.status, run.messages = reply, "filed", messages + [
             {"role": "assistant", "content": reply}
         ]
         await db.commit()
-        await _audit(db, run.id, "verdict", {"summary": reply, "steps": 0})
+        await _audit(db, run.id, "verdict", {"summary": reply, "steps": 0, "grounded": True})
+        await emit({"type": "filed", "run_id": run.id, "summary": reply})
+        _spawn_distill(run.id, text, reply)
+        return run
     else:
         run = await _continue_loop(db, run, messages, emit)
 
