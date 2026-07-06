@@ -10,6 +10,7 @@ systems, with an append-only audit trail.
 | File | Scope component | Responsibility |
 |---|---|---|
 | `app/config.py` | — | env-driven settings; the LLM is a deployment decision |
+| `app/auth.py` | 7.4 | argon2 password hashing + stateless JWT; `current_user` dependency guards every operational endpoint |
 | `app/db.py` | 7.3, 7.8 | SQLAlchemy async models: `systems`, `tools`, `runs`, `audit_events` (JSONB) |
 | `app/llm.py` | 7.5 | ALL model access goes through here (LiteLLM). Never call a provider SDK directly |
 | `app/ingestion.py` | 7.1, 7.2, 7.7 | OpenAPI spec → tool defs; capability evaluation (individual + joint + risks) with honest heuristic fallback when no model is reachable |
@@ -47,12 +48,15 @@ Smoke test commands are in `README.md`. The front-end deck auto-detects the engi
    `runs.messages`) the first time the model requests one. `/runs/{id}/approve` resumes the
    loop with the gate open for that run; `/runs/{id}/deny` feeds the model an
    operator-denied tool result. The verdict itself is audited.
-2. **The model never sees credentials.** Secrets belong in the executor (`_execute`), injected
+2. **Every operational endpoint requires a valid JWT** (`Depends(auth.current_user)`); only
+   /health and /auth/* are open. The authenticated user's email is stamped on `runs.operator`
+   and into audit events — approvals are attributable to a real person.
+3. **The model never sees credentials.** Secrets belong in the executor (`_execute`), injected
    per-request. There is no code path that puts a key into a prompt; keep it that way.
-3. **Audit before action**: `_audit()` commits the `call` event before the HTTP request fires.
-4. **Provider-agnostic**: all model calls via `app/llm.py`; switching models must remain an
+4. **Audit before action**: `_audit()` commits the `call` event before the HTTP request fires.
+5. **Provider-agnostic**: all model calls via `app/llm.py`; switching models must remain an
    env-var-only change (`LLM_MODEL`, plus provider key/base-url vars).
-5. **Honest fallbacks**: when no LLM is reachable, capability evaluation returns the heuristic
+6. **Honest fallbacks**: when no LLM is reachable, capability evaluation returns the heuristic
    result clearly labeled `evaluated_by: heuristic…` — never pretend a model reasoned.
 
 ## Conventions

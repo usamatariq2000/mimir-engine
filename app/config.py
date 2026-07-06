@@ -17,5 +17,9 @@ class Settings(BaseSettings):
     max_agent_steps: int = 20
     tool_timeout_s: float = 15.0
 
+    # Auth (dev default; override JWT_SECRET in .env for anything real)
+    jwt_secret: str = "dev-only-change-me-in-production"
+    jwt_expiry_hours: int = 168  # 7 days
+
 
 settings = Settings()

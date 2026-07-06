@@ -134,11 +134,11 @@ async def _execute(db: AsyncSession, run_id: str, tool: Tool, system: System, ar
     return result
 
 
-async def run_intent(db: AsyncSession, intent: str, emit=_noop) -> Run:
-    run = Run(intent=intent)
+async def run_intent(db: AsyncSession, intent: str, emit=_noop, operator: str = "") -> Run:
+    run = Run(intent=intent, operator=operator)
     db.add(run)
     await db.commit()
-    await _audit(db, run.id, "intent", {"text": intent})
+    await _audit(db, run.id, "intent", {"text": intent, "operator": operator})
 
     tools = (await db.execute(select(Tool))).scalars().all()
     systems = {s.id: s for s in (await db.execute(select(System))).scalars().all()}
@@ -366,7 +366,7 @@ async def _distill_memories(run_id: str, exchange: str) -> None:
         traceback.print_exc()
 
 
-async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop) -> Run:
+async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop, operator: str = "") -> Run:
     """One conversational turn. The model may reply (discussion) or act
     (tools); either way the session's context persists and grows."""
     retrieved = await knowledge.retrieve(db, text, k=4)
@@ -383,10 +383,10 @@ async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop
         messages = [system_msg]
     messages.append({"role": "user", "content": text})
 
-    run = Run(intent=text, session_id=session.id)
+    run = Run(intent=text, session_id=session.id, operator=operator)
     db.add(run)
     await db.commit()
-    await _audit(db, run.id, "intent", {"text": text, "session": session.id})
+    await _audit(db, run.id, "intent", {"text": text, "session": session.id, "operator": operator})
 
     # ── Semantic router + GROUNDING HARNESS (code, not prompt) ──
     route = await knowledge.route(text)

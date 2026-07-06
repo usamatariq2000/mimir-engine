@@ -7,3 +7,5 @@ asyncpg>=0.30
 httpx>=0.28
 litellm>=1.55
 python-dotenv>=1.0
+pyjwt>=2.10
+argon2-cffi>=23.1

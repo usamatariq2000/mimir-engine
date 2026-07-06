@@ -14,14 +14,15 @@ import json
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import delete as sa_delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import knowledge, llm
-from .db import AuditEvent, ChatSession, Memory, Run, SessionLocal, System, Tool, init_db
+from . import auth, knowledge, llm
+from .db import AuditEvent, ChatSession, Memory, Run, SessionLocal, System, Tool, User, init_db
 from .ingestion import evaluate_capabilities, ingest_spec
 from .runtime import converse, resolve_approval, run_intent
 
@@ -86,6 +87,17 @@ class CoupleSystem(BaseModel):
     base_url: str
 
 
+class Register(BaseModel):
+    name: str
+    email: str
+    password: str
+
+
+class Login(BaseModel):
+    email: str
+    password: str
+
+
 class Intent(BaseModel):
     text: str
 
@@ -100,8 +112,41 @@ async def health():
     return {"engine": "ok", "llm": await llm.available()}
 
 
+def _auth_payload(user: User) -> dict:
+    return {"token": auth.issue_token(user), "user": {"id": user.id, "email": user.email, "name": user.name}}
+
+
+@app.post("/auth/register", status_code=201)
+async def register(body: Register, db: AsyncSession = Depends(get_db)):
+    email = body.email.strip().lower()
+    if "@" not in email or len(body.password) < 6:
+        raise HTTPException(422, "valid email and a 6+ character password are required")
+    exists = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    if exists:
+        raise HTTPException(409, "an account with that email already exists")
+    user = User(email=email, name=body.name.strip(), password_hash=auth.hash_password(body.password))
+    db.add(user)
+    db.add(AuditEvent(kind="account_created", payload={"email": email}))
+    await db.commit()
+    return _auth_payload(user)
+
+
+@app.post("/auth/login")
+async def login(body: Login, db: AsyncSession = Depends(get_db)):
+    email = body.email.strip().lower()
+    user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    if user is None or not auth.verify_password(body.password, user.password_hash):
+        raise HTTPException(401, "wrong email or password")
+    return _auth_payload(user)
+
+
+@app.get("/auth/me")
+async def me(user: User = Depends(auth.current_user)):
+    return {"id": user.id, "email": user.email, "name": user.name}
+
+
 @app.post("/systems", status_code=201)
-async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db)):
+async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
     try:
         spec, tool_defs = await ingest_spec(body.spec_url)
     except Exception as exc:
@@ -135,7 +180,7 @@ async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db)):
 
 
 @app.get("/systems")
-async def list_systems(db: AsyncSession = Depends(get_db)):
+async def list_systems(db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
     import httpx
 
     systems = (await db.execute(select(System))).scalars().all()
@@ -168,7 +213,7 @@ async def list_systems(db: AsyncSession = Depends(get_db)):
 
 
 @app.delete("/systems/{system_id}", status_code=204)
-async def delete_system(system_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_system(system_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
     system = await db.get(System, system_id)
     if system is None:
         raise HTTPException(404, "unknown system")
@@ -180,7 +225,7 @@ async def delete_system(system_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @app.get("/systems/{system_id}")
-async def get_system(system_id: str, db: AsyncSession = Depends(get_db)):
+async def get_system(system_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
     system = await db.get(System, system_id)
     if system is None:
         raise HTTPException(404, "unknown system")
@@ -204,8 +249,8 @@ async def get_system(system_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @app.post("/intents", status_code=201)
-async def post_intent(body: Intent, db: AsyncSession = Depends(get_db)):
-    run = await run_intent(db, body.text)
+async def post_intent(body: Intent, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
+    run = await run_intent(db, body.text, operator=user.email)
     return _run_payload(run)
 
 
@@ -248,7 +293,7 @@ def _sse_stream(work) -> StreamingResponse:
 
 
 @app.post("/chat/stream")
-async def chat_stream(body: ChatTurn):
+async def chat_stream(body: ChatTurn, user: User = Depends(auth.current_user)):
     """One conversational turn (SSE). Creates the session on first use and
     announces its id so the client can continue the same brain."""
 
@@ -261,7 +306,7 @@ async def chat_stream(body: ChatTurn):
             session_db.add(chat)
             await session_db.commit()
         await emit({"type": "session", "id": chat.id})
-        return await converse(session_db, chat, body.text, emit)
+        return await converse(session_db, chat, body.text, emit, operator=user.email)
 
     return _sse_stream(work)
 
@@ -280,7 +325,7 @@ async def get_chat(session_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @app.post("/knowledge/reindex")
-async def reindex_knowledge(db: AsyncSession = Depends(get_db)):
+async def reindex_knowledge(db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
     """Rebuild the whole knowledge base: Mimir's self-docs + every coupled system."""
     total = await knowledge.index_self(db)
     for system in (await db.execute(select(System))).scalars().all():
@@ -292,52 +337,52 @@ async def reindex_knowledge(db: AsyncSession = Depends(get_db)):
 
 
 @app.get("/memories")
-async def list_memories(db: AsyncSession = Depends(get_db)):
+async def list_memories(db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
     rows = (await db.execute(select(Memory).order_by(Memory.created_at.desc()).limit(50))).scalars().all()
     return [{"content": m.content, "at": m.created_at.isoformat()} for m in rows]
 
 
 @app.post("/intents/stream")
-async def post_intent_stream(body: Intent):
-    return _sse_stream(lambda session, emit: run_intent(session, body.text, emit))
+async def post_intent_stream(body: Intent, user: User = Depends(auth.current_user)):
+    return _sse_stream(lambda session, emit: run_intent(session, body.text, emit, operator=user.email))
 
 
 @app.post("/runs/{run_id}/resolve/stream")
-async def resolve_stream(run_id: str, approved: bool = True):
+async def resolve_stream(run_id: str, approved: bool = True, user: User = Depends(auth.current_user)):
     async def work(session: AsyncSession, emit):
         run = await session.get(Run, run_id)
         if run is None or run.status != "held":
             await emit({"type": "failed", "summary": "run not found or not held"})
             return None
-        return await resolve_approval(session, run, approved=approved, emit=emit)
+        return await resolve_approval(session, run, approved=approved, operator=user.email, emit=emit)
 
     return _sse_stream(work)
 
 
 @app.post("/runs/{run_id}/approve")
-async def approve_run(run_id: str, db: AsyncSession = Depends(get_db)):
+async def approve_run(run_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
     run = await db.get(Run, run_id)
     if run is None:
         raise HTTPException(404, "unknown run")
     if run.status != "held":
         raise HTTPException(409, f"run is {run.status}, not held")
-    run = await resolve_approval(db, run, approved=True)
+    run = await resolve_approval(db, run, approved=True, operator=user.email)
     return _run_payload(run)
 
 
 @app.post("/runs/{run_id}/deny")
-async def deny_run(run_id: str, db: AsyncSession = Depends(get_db)):
+async def deny_run(run_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
     run = await db.get(Run, run_id)
     if run is None:
         raise HTTPException(404, "unknown run")
     if run.status != "held":
         raise HTTPException(409, f"run is {run.status}, not held")
-    run = await resolve_approval(db, run, approved=False)
+    run = await resolve_approval(db, run, approved=False, operator=user.email)
     return _run_payload(run)
 
 
 @app.get("/runs")
-async def list_runs(db: AsyncSession = Depends(get_db)):
+async def list_runs(db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
     runs = (await db.execute(select(Run).order_by(Run.created_at.desc()).limit(60))).scalars().all()
     return [
         {
@@ -346,6 +391,7 @@ async def list_runs(db: AsyncSession = Depends(get_db)):
             "status": r.status,
             "summary": r.summary,
             "steps": r.steps,
+            "operator": r.operator or "",
             "created_at": r.created_at.isoformat(),
         }
         for r in runs
@@ -353,7 +399,7 @@ async def list_runs(db: AsyncSession = Depends(get_db)):
 
 
 @app.get("/runs/{run_id}")
-async def get_run(run_id: str, db: AsyncSession = Depends(get_db)):
+async def get_run(run_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
     run = await db.get(Run, run_id)
     if run is None:
         raise HTTPException(404, "unknown run")
@@ -373,7 +419,7 @@ async def get_run(run_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @app.get("/audit")
-async def list_audit(db: AsyncSession = Depends(get_db)):
+async def list_audit(db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
     events = (
         (await db.execute(select(AuditEvent).order_by(AuditEvent.at.desc()).limit(200))).scalars().all()
     )

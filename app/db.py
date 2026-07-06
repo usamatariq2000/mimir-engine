@@ -23,6 +23,18 @@ class Base(DeclarativeBase):
     pass
 
 
+class User(Base):
+    """An operator account. Password is argon2-hashed; the hash never leaves here."""
+
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(12), primary_key=True, default=_id)
+    email: Mapped[str] = mapped_column(String(200), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(120), default="")
+    password_hash: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
 class System(Base):
     """A coupled external system (7.1). JSON columns keep per-client shape
     flexible, per the scope's data strategy."""
@@ -85,6 +97,7 @@ class Run(Base):
 
     id: Mapped[str] = mapped_column(String(12), primary_key=True, default=_id)
     session_id: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    operator: Mapped[str] = mapped_column(String(200), default="")
     intent: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(20), default="running")  # running|filed|failed|held
     summary: Mapped[str] = mapped_column(Text, default="")
