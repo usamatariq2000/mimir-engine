@@ -130,7 +130,10 @@ async def run_intent(db: AsyncSession, intent: str, emit=_noop) -> Run:
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": intent},
     ]
-    return await _continue_loop(db, run, messages, emit)
+    run = await _continue_loop(db, run, messages, emit)
+    if run.status == "filed":
+        await emit({"type": "filed", "run_id": run.id, "summary": run.summary})
+    return run
 
 
 def _serialize_calls(tool_calls) -> list[dict]:
@@ -198,9 +201,24 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict], emit=
     openai_tools = [_to_openai_tool(t) for t in tools]
     steps: list[dict] = list(run.steps or [])
     seen: dict[tuple, dict] = {}  # (tool, args) → result: small models love to repeat calls
+    stalled_turns = 0  # consecutive turns that executed nothing new
 
     for _ in range(settings.max_agent_steps):
         await emit({"type": "thinking"})
+        # circuit breaker: a stalled model gets its tools taken away so it
+        # must answer the operator instead of orbiting the same calls
+        if stalled_turns >= 2:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": "Stop calling tools. Answer the operator NOW in plain text, "
+                    "using only the tool results already in this conversation.",
+                }
+            )
+            run.summary = _clean_summary(
+                await llm.complete(messages, temperature=0.1, max_tokens=400)
+            )
+            break
         msg = await llm.complete_with_tools(messages, openai_tools, temperature=0.1)
 
         if not getattr(msg, "tool_calls", None):
@@ -236,6 +254,7 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict], emit=
             await emit({"type": "held", "run_id": run.id, "pending": run.pending})
             return run
 
+        executed_new = False
         for call in calls:
             gated = (
                 by_name.get(call["function"]["name"])
@@ -252,9 +271,11 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict], emit=
             else:
                 result = await _run_call(db, run, call, by_name, systems, steps, emit)
                 seen[key] = result
+                executed_new = True
             messages.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)[:4000]}
             )
+        stalled_turns = 0 if executed_new else stalled_turns + 1
     else:
         run.summary = run.summary or "Step budget exhausted before completion."
 
@@ -264,7 +285,6 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict], emit=
     run.status = "filed"
     await db.commit()
     await _audit(db, run.id, "verdict", {"summary": run.summary, "steps": len(steps)})
-    await emit({"type": "filed", "run_id": run.id, "summary": run.summary})
     return run
 
 
@@ -304,7 +324,10 @@ async def _distill_memories(run_id: str, exchange: str) -> None:
                     db.add(Memory(content=f.strip(), source_run=run_id))
             await db.commit()
     except Exception:
-        pass  # memory is best-effort; never let it break a run
+        import traceback
+
+        print("[distill] failed:", flush=True)
+        traceback.print_exc()
 
 
 async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop) -> Run:
@@ -329,9 +352,11 @@ async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop
         await db.commit()
         import asyncio as _asyncio
 
-        _asyncio.get_event_loop().create_task(
+        _asyncio.create_task(
             _distill_memories(run.id, f"OPERATOR: {text}\nMIMIR: {run.summary}")
         )
+        # terminal event LAST — the SSE stream tears down the moment it sees it
+        await emit({"type": "filed", "run_id": run.id, "summary": run.summary})
     return run
 
 
@@ -376,9 +401,11 @@ async def resolve_approval(db: AsyncSession, run: Run, approved: bool, operator:
     run.steps = steps
     await db.commit()
     run = await _continue_loop(db, run, messages, emit)
-    if run.status == "filed" and run.session_id:
-        session = await db.get(ChatSession, run.session_id)
-        if session is not None:
-            session.messages = run.messages
-            await db.commit()
+    if run.status == "filed":
+        if run.session_id:
+            session = await db.get(ChatSession, run.session_id)
+            if session is not None:
+                session.messages = run.messages
+                await db.commit()
+        await emit({"type": "filed", "run_id": run.id, "summary": run.summary})
     return run

@@ -67,6 +67,21 @@ Smoke test commands are in `README.md`. The front-end deck auto-detects the engi
 - The founder is learning AI/ML: when changing `llm.py`/`runtime.py`, explain the why
   (tool-calling loop mechanics, prompt design) in the PR/summary, not just the what.
 
+## Conversational layer (added 2026-07-06)
+
+`/chat/stream` is the primary product surface now: persistent `chat_sessions` (full message
+history), discuss-before-acting policy (writes still hard-held by the approval gate — defense
+in depth), and a growing `memories` table (facts distilled after each filed turn, injected
+into every future system prompt). Engineering notes:
+- **Terminal SSE events must be emitted LAST** — the stream tears down on held/filed/failed;
+  emitting them before session-sync/memory-spawn caused a data-loss race (fixed).
+- **Stall circuit breaker**: after 2 consecutive turns with no new tool executions, tools are
+  withdrawn and the model must answer in plain text. qwen2.5:7b orbits repeat calls without it.
+- Model-quality ceiling: 7B occasionally hallucinates "already fetched" data, invents ids
+  (the approval card is the safety net), or emits tool-call JSON as prose (guarded in
+  `_clean_summary`). For production feel, swap `LLM_MODEL` to a stronger model — the code
+  path is identical.
+
 ## Next steps (Phase order)
 
 1. ~~Approval enforcement~~ DONE 2026-07-06 (deck shows the held card with Approve/Deny).
