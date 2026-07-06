@@ -24,7 +24,7 @@ async def available() -> bool:
         await litellm.acompletion(
             messages=[{"role": "user", "content": "ping"}],
             max_tokens=4,
-            timeout=5,
+            timeout=30,
             **_kwargs(),
         )
         return True

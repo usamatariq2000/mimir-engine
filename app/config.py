@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
 
     # Agent guardrails
-    max_agent_steps: int = 8
+    max_agent_steps: int = 14
     tool_timeout_s: float = 15.0
 
 

@@ -1,0 +1,73 @@
+# Mimir Engine — agent instructions
+
+The Python execution layer behind the Mimir product. The front-end lives in the sibling
+repo `../project-mimir` (Next.js; read its `PROJECT_SCOPE.md` for the full product vision).
+This service converts APIs into AI-executable tools and runs operator intents against real
+systems, with an append-only audit trail.
+
+## Architecture map
+
+| File | Scope component | Responsibility |
+|---|---|---|
+| `app/config.py` | — | env-driven settings; the LLM is a deployment decision |
+| `app/db.py` | 7.3, 7.8 | SQLAlchemy async models: `systems`, `tools`, `runs`, `audit_events` (JSONB) |
+| `app/llm.py` | 7.5 | ALL model access goes through here (LiteLLM). Never call a provider SDK directly |
+| `app/ingestion.py` | 7.1, 7.2, 7.7 | OpenAPI spec → tool defs; capability evaluation (individual + joint + risks) with honest heuristic fallback when no model is reachable |
+| `app/runtime.py` | 7.5, 7.6, 7.8 | agent loop (tool-calling, max `max_agent_steps`), HTTP executor, audit writes |
+| `app/main.py` | — | FastAPI surface: `/health`, `/systems`, `/intents`, `/runs`, `/audit` |
+| `sample_api/main.py` | — | Acme Commerce: the controlled dev target (orders/payments/tickets, reseeds on boot) |
+
+## Run book
+
+```bash
+docker compose up -d                                   # postgres :5433, redis :6381
+source .venv/bin/activate                              # python3 -m venv .venv; pip install -r requirements.txt
+uvicorn sample_api.main:app --port 8001                # terminal 1
+uvicorn app.main:app --port 8010                       # terminal 2
+ollama serve & ollama pull qwen2.5:7b                  # local LLM (free)
+```
+
+Smoke test commands are in `README.md`. The front-end deck auto-detects the engine at
+`http://127.0.0.1:8010` (override with `NEXT_PUBLIC_ENGINE_URL` in the web repo).
+
+## Machine gotchas (this dev machine)
+
+- **Do NOT bind :8000** — Docker squats `*:8000` on IPv6, and `localhost` resolves to `::1`,
+  so requests silently hit the wrong server. Engine runs on **:8010**; always curl `127.0.0.1`.
+- Ports 5432/6379/6380 were taken → compose maps postgres **:5433**, redis **:6381**.
+- First LLM call after idle cold-loads the 4.7GB model (~20s). The `available()` probe uses a
+  30s timeout for this reason; warm with a tiny `/api/generate` call if tests are flaky.
+
+## Invariants — do not regress these
+
+1. **Writes are gated**: any non-GET tool gets `permission: "approval"` at ingestion.
+   (Approval *enforcement* is not built yet — see Next steps.)
+2. **The model never sees credentials.** Secrets belong in the executor (`_execute`), injected
+   per-request. There is no code path that puts a key into a prompt; keep it that way.
+3. **Audit before action**: `_audit()` commits the `call` event before the HTTP request fires.
+4. **Provider-agnostic**: all model calls via `app/llm.py`; switching models must remain an
+   env-var-only change (`LLM_MODEL`, plus provider key/base-url vars).
+5. **Honest fallbacks**: when no LLM is reachable, capability evaluation returns the heuristic
+   result clearly labeled `evaluated_by: heuristic…` — never pretend a model reasoned.
+
+## Conventions
+
+- Python 3.13, FastAPI + Pydantic v2 + SQLAlchemy 2 async. No ORM migrations yet —
+  `create_all` on startup; introduce Alembic before any schema change that must preserve data.
+- Keep modules aligned to the scope components above; if a module grows past ~300 lines,
+  split it rather than blending responsibilities (these boundaries are the future
+  service-extraction seams).
+- The founder is learning AI/ML: when changing `llm.py`/`runtime.py`, explain the why
+  (tool-calling loop mechanics, prompt design) in the PR/summary, not just the what.
+
+## Next steps (Phase order)
+
+1. Approval enforcement: `approval` tools pause the run (`status: held`) until a human
+   confirms via a new `/runs/{id}/approve` endpoint; deck already has approval UI language.
+2. SSE streaming of run steps so the deck canvas animates in real time (it currently
+   animates post-hoc from the completed run).
+3. Vault: encrypted credential storage keyed per system; executor injects auth headers.
+4. ARQ + Redis job queue: move `run_intent` into workers (compose already ships Redis).
+5. Text-document ingestion (the front-end's "undocumented API" evaluation, for real).
+6. Post-MVP learning project: LoRA fine-tune a small model on intent→tool routing using
+   accumulated `runs`/`audit_events` data (Unsloth/HF, separate `ml/` dir).
