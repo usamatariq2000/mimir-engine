@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import llm
 from .config import settings
-from .db import AuditEvent, Run, System, Tool
+from .db import AuditEvent, ChatSession, Memory, Run, System, Tool
 
 Emit = "callable[[dict], typing.Awaitable[None]] | None"
 
@@ -31,6 +31,28 @@ until done. Never repeat a tool call you already made with identical
 arguments — reuse its result. When finished, reply in PLAIN TEXT (no JSON):
 a short summary of what you did with concrete numbers. Never invent results —
 only report what tool calls returned."""
+
+CONVERSE_PROMPT = """You are Mimir, an AI operator in an ongoing conversation with a human
+operator, able to execute real actions in their business systems through tools.
+
+Rules of engagement:
+1. YOU KNOW NOTHING YOU HAVEN'T FETCHED. If a fact about current data does not
+   come from a tool result VISIBLE IN THIS CONVERSATION, you do not know it —
+   call the read tool. Never claim data "was already received" unless the tool
+   result is literally in this conversation.
+2. DISCUSS FIRST. For ambiguous, risky, or impactful requests: gather facts
+   with read tools, then reply with a short plan or clarifying question
+   (concrete numbers, plain text). Do NOT execute mutating actions yet.
+3. CONFIRM BEFORE ACTING. Only call write/mutating tools after the operator
+   clearly says yes to your plan — and only with ids taken from tool results
+   in this conversation, never invented ones.
+4. Read-only tools may be used freely at any time.
+5. Reply in PLAIN TEXT, never JSON. Be brief and precise. Never invent
+   results — only report what tools actually returned.
+6. This conversation persists: use what was said and learned earlier.
+
+Durable knowledge from previous sessions:
+{memories}"""
 
 
 async def _audit(db: AsyncSession, run_id: str | None, kind: str, payload: dict) -> None:
@@ -150,12 +172,18 @@ async def _run_call(
 def _clean_summary(raw: str) -> str:
     """Small models sometimes wrap their final answer in JSON — unwrap it."""
     text = raw.strip()
+    # degradation guard: a "tool call" emitted as prose is not an answer
+    if '"function"' in text and '"name"' in text and text.startswith("{"):
+        return "Done — the executed actions are in the record above. (The model's closing summary was malformed.)"
     if text.startswith("{"):
         try:
             data = json.loads(text)
-            for key in ("message", "summary", "answer", "response", "text"):
+            for key in ("message", "summary", "answer", "response", "text", "note", "reply"):
                 if isinstance(data.get(key), str):
                     return data[key].strip()
+            strings = [v for v in data.values() if isinstance(v, str)]
+            if len(strings) == 1:
+                return strings[0].strip()
         except json.JSONDecodeError:
             pass
     return text
@@ -231,12 +259,79 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict], emit=
         run.summary = run.summary or "Step budget exhausted before completion."
 
     run.steps = steps
-    run.messages = []  # conversation no longer needed once filed
+    run.messages = messages  # kept: sessions and audits read the transcript
     run.pending = []
     run.status = "filed"
     await db.commit()
     await _audit(db, run.id, "verdict", {"summary": run.summary, "steps": len(steps)})
     await emit({"type": "filed", "run_id": run.id, "summary": run.summary})
+    return run
+
+
+async def _memory_block(db: AsyncSession) -> str:
+    rows = (
+        (await db.execute(select(Memory).order_by(Memory.created_at.desc()).limit(15)))
+        .scalars()
+        .all()
+    )
+    if not rows:
+        return "(nothing recorded yet)"
+    return "\n".join(f"- {m.content}" for m in reversed(rows))
+
+
+async def _distill_memories(run_id: str, exchange: str) -> None:
+    """After a filed turn, extract at most 2 durable facts worth keeping —
+    business vocabulary, operator preferences, corrections. Runs detached."""
+    from .db import SessionLocal
+
+    prompt = (
+        "From this operator↔AI exchange, extract at most 2 SHORT facts worth "
+        "remembering permanently (business terms, operator preferences, corrections). "
+        'Reply ONLY a JSON array of strings, e.g. ["fact one"]. Reply [] if nothing '
+        "is durable.\n\nEXCHANGE:\n" + exchange[-3000:]
+    )
+    try:
+        raw = await llm.complete([{"role": "user", "content": prompt}], max_tokens=200, temperature=0)
+        import re as _re
+
+        match = _re.search(r"\[.*\]", raw, _re.DOTALL)
+        facts = json.loads(match.group(0)) if match else []
+        if not isinstance(facts, list):
+            return
+        async with SessionLocal() as db:
+            for f in facts[:2]:
+                if isinstance(f, str) and 8 < len(f) < 300:
+                    db.add(Memory(content=f.strip(), source_run=run_id))
+            await db.commit()
+    except Exception:
+        pass  # memory is best-effort; never let it break a run
+
+
+async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop) -> Run:
+    """One conversational turn. The model may reply (discussion) or act
+    (tools); either way the session's context persists and grows."""
+    system_msg = {"role": "system", "content": CONVERSE_PROMPT.format(memories=await _memory_block(db))}
+    if session.messages:
+        messages = [system_msg] + list(session.messages)[1:]  # refresh memories in the system slot
+    else:
+        messages = [system_msg]
+    messages.append({"role": "user", "content": text})
+
+    run = Run(intent=text, session_id=session.id)
+    db.add(run)
+    await db.commit()
+    await _audit(db, run.id, "intent", {"text": text, "session": session.id})
+
+    run = await _continue_loop(db, run, messages, emit)
+
+    if run.status == "filed":
+        session.messages = run.messages
+        await db.commit()
+        import asyncio as _asyncio
+
+        _asyncio.get_event_loop().create_task(
+            _distill_memories(run.id, f"OPERATOR: {text}\nMIMIR: {run.summary}")
+        )
     return run
 
 
@@ -280,4 +375,10 @@ async def resolve_approval(db: AsyncSession, run: Run, approved: bool, operator:
         )
     run.steps = steps
     await db.commit()
-    return await _continue_loop(db, run, messages, emit)
+    run = await _continue_loop(db, run, messages, emit)
+    if run.status == "filed" and run.session_id:
+        session = await db.get(ChatSession, run.session_id)
+        if session is not None:
+            session.messages = run.messages
+            await db.commit()
+    return run

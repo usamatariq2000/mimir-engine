@@ -21,9 +21,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import llm
-from .db import AuditEvent, Run, SessionLocal, System, Tool, init_db
+from .db import AuditEvent, ChatSession, Memory, Run, SessionLocal, System, Tool, init_db
 from .ingestion import evaluate_capabilities, ingest_spec
-from .runtime import resolve_approval, run_intent
+from .runtime import converse, resolve_approval, run_intent
 
 
 def _run_payload(run: Run) -> dict:
@@ -88,6 +88,11 @@ class CoupleSystem(BaseModel):
 
 class Intent(BaseModel):
     text: str
+
+
+class ChatTurn(BaseModel):
+    text: str
+    session_id: str | None = None
 
 
 @app.get("/health")
@@ -206,6 +211,44 @@ def _sse_stream(work) -> StreamingResponse:
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/chat/stream")
+async def chat_stream(body: ChatTurn):
+    """One conversational turn (SSE). Creates the session on first use and
+    announces its id so the client can continue the same brain."""
+
+    async def work(session_db: AsyncSession, emit):
+        chat = None
+        if body.session_id:
+            chat = await session_db.get(ChatSession, body.session_id)
+        if chat is None:
+            chat = ChatSession()
+            session_db.add(chat)
+            await session_db.commit()
+        await emit({"type": "session", "id": chat.id})
+        return await converse(session_db, chat, body.text, emit)
+
+    return _sse_stream(work)
+
+
+@app.get("/chat/{session_id}")
+async def get_chat(session_id: str, db: AsyncSession = Depends(get_db)):
+    chat = await db.get(ChatSession, session_id)
+    if chat is None:
+        raise HTTPException(404, "unknown session")
+    visible = [
+        {"role": m["role"], "text": m.get("content", "")}
+        for m in (chat.messages or [])
+        if m["role"] in ("user", "assistant") and m.get("content")
+    ]
+    return {"id": chat.id, "messages": visible}
+
+
+@app.get("/memories")
+async def list_memories(db: AsyncSession = Depends(get_db)):
+    rows = (await db.execute(select(Memory).order_by(Memory.created_at.desc()).limit(50))).scalars().all()
+    return [{"content": m.content, "at": m.created_at.isoformat()} for m in rows]
 
 
 @app.post("/intents/stream")

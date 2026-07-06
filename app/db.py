@@ -54,12 +54,37 @@ class Tool(Base):
     purpose: Mapped[str] = mapped_column(Text, default="")  # LLM capability analysis
 
 
+class ChatSession(Base):
+    """An ongoing operator conversation — the deck's living context. Messages
+    accumulate across turns so the agent reasons WITH history, not from zero."""
+
+    __tablename__ = "chat_sessions"
+
+    id: Mapped[str] = mapped_column(String(12), primary_key=True, default=_id)
+    messages: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class Memory(Base):
+    """Distilled durable knowledge (7.7): business facts and operator
+    preferences extracted from filed conversations, injected into every
+    future system prompt. The brain that grows."""
+
+    __tablename__ = "memories"
+
+    id: Mapped[str] = mapped_column(String(12), primary_key=True, default=_id)
+    content: Mapped[str] = mapped_column(Text)
+    source_run: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
 class Run(Base):
     """One intent → execution record (7.5 + 7.6)."""
 
     __tablename__ = "runs"
 
     id: Mapped[str] = mapped_column(String(12), primary_key=True, default=_id)
+    session_id: Mapped[str | None] = mapped_column(String(12), nullable=True)
     intent: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(String(20), default="running")  # running|filed|failed|held
     summary: Mapped[str] = mapped_column(Text, default="")
