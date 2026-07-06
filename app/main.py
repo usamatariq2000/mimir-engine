@@ -9,10 +9,13 @@ GET  /audit             the append-only causal chain
 GET  /health            engine + LLM liveness (the deck's boot preflight)
 """
 
+import asyncio
+import json
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -141,6 +144,61 @@ async def get_system(system_id: str, db: AsyncSession = Depends(get_db)):
 async def post_intent(body: Intent, db: AsyncSession = Depends(get_db)):
     run = await run_intent(db, body.text)
     return _run_payload(run)
+
+
+TERMINAL_EVENTS = {"held", "filed", "failed"}
+
+
+def _sse_stream(work) -> StreamingResponse:
+    """Run `work(emit)` in a task with its own DB session; relay its events
+    as Server-Sent Events until a terminal event lands."""
+    queue: asyncio.Queue[dict] = asyncio.Queue()
+
+    async def emit(event: dict) -> None:
+        await queue.put(event)
+
+    async def runner() -> None:
+        try:
+            async with SessionLocal() as session:
+                run = await work(session, emit)
+                if run is not None and run.status == "failed":
+                    await queue.put({"type": "failed", "run_id": run.id, "summary": run.summary})
+        except Exception as exc:  # surface crashes to the client, don't hang it
+            await queue.put({"type": "failed", "summary": f"engine error: {exc}"})
+
+    async def gen():
+        task = asyncio.create_task(runner())
+        try:
+            while True:
+                event = await queue.get()
+                yield f"data: {json.dumps(event)}\n\n"
+                if event["type"] in TERMINAL_EVENTS:
+                    break
+        finally:
+            task.cancel()
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/intents/stream")
+async def post_intent_stream(body: Intent):
+    return _sse_stream(lambda session, emit: run_intent(session, body.text, emit))
+
+
+@app.post("/runs/{run_id}/resolve/stream")
+async def resolve_stream(run_id: str, approved: bool = True):
+    async def work(session: AsyncSession, emit):
+        run = await session.get(Run, run_id)
+        if run is None or run.status != "held":
+            await emit({"type": "failed", "summary": "run not found or not held"})
+            return None
+        return await resolve_approval(session, run, approved=approved, emit=emit)
+
+    return _sse_stream(work)
 
 
 @app.post("/runs/{run_id}/approve")

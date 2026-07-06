@@ -17,12 +17,20 @@ from . import llm
 from .config import settings
 from .db import AuditEvent, Run, System, Tool
 
+Emit = "callable[[dict], typing.Awaitable[None]] | None"
+
+
+async def _noop(_: dict) -> None:
+    return None
+
+
 SYSTEM_PROMPT = """You are Mimir, an execution layer operating real business systems.
 You are given tools generated from the connected systems' APIs. To fulfil the
 operator's intent: select and call tools, read their results, and continue
-until done. Then reply with a short plain-language summary of what you did,
-with concrete numbers. Never invent results — only report what tool calls
-returned."""
+until done. Never repeat a tool call you already made with identical
+arguments — reuse its result. When finished, reply in PLAIN TEXT (no JSON):
+a short summary of what you did with concrete numbers. Never invent results —
+only report what tool calls returned."""
 
 
 async def _audit(db: AsyncSession, run_id: str | None, kind: str, payload: dict) -> None:
@@ -73,7 +81,7 @@ async def _execute(db: AsyncSession, run_id: str, tool: Tool, system: System, ar
     return result
 
 
-async def run_intent(db: AsyncSession, intent: str) -> Run:
+async def run_intent(db: AsyncSession, intent: str, emit=_noop) -> Run:
     run = Run(intent=intent)
     db.add(run)
     await db.commit()
@@ -100,7 +108,7 @@ async def run_intent(db: AsyncSession, intent: str) -> Run:
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": intent},
     ]
-    return await _continue_loop(db, run, messages)
+    return await _continue_loop(db, run, messages, emit)
 
 
 def _serialize_calls(tool_calls) -> list[dict]:
@@ -115,30 +123,45 @@ def _serialize_calls(tool_calls) -> list[dict]:
 
 
 async def _run_call(
-    db: AsyncSession, run: Run, call: dict, by_name: dict, systems: dict, steps: list[dict]
+    db: AsyncSession, run: Run, call: dict, by_name: dict, systems: dict, steps: list[dict], emit=_noop
 ) -> dict:
     """Execute one (serialized) tool call and record the step."""
     tool = by_name.get(call["function"]["name"])
     if tool is None:
         return {"error": f"unknown tool {call['function']['name']}"}
     await _audit(db, run.id, "tool_selected", {"tool": tool.name})
+    await emit({"type": "executing", "tool": tool.name, "system": systems[tool.system_id].name})
     try:
         args = json.loads(call["function"]["arguments"])
     except json.JSONDecodeError:
         args = {}
     result = await _execute(db, run.id, tool, systems[tool.system_id], args)
-    steps.append(
-        {
-            "tool": tool.name,
-            "system": systems[tool.system_id].name,
-            "status": result.get("status"),
-            "ms": result.get("ms"),
-        }
-    )
+    step = {
+        "tool": tool.name,
+        "system": systems[tool.system_id].name,
+        "status": result.get("status"),
+        "ms": result.get("ms"),
+    }
+    steps.append(step)
+    await emit({"type": "step", "step": step})
     return result
 
 
-async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict]) -> Run:
+def _clean_summary(raw: str) -> str:
+    """Small models sometimes wrap their final answer in JSON — unwrap it."""
+    text = raw.strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+            for key in ("message", "summary", "answer", "response", "text"):
+                if isinstance(data.get(key), str):
+                    return data[key].strip()
+        except json.JSONDecodeError:
+            pass
+    return text
+
+
+async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict], emit=_noop) -> Run:
     """The agent loop. Pauses (status=held) the first time the model asks for
     an approval-gated tool; /runs/{id}/approve resumes it from here."""
     tools = (await db.execute(select(Tool))).scalars().all()
@@ -148,10 +171,11 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict]) -> Ru
     steps: list[dict] = list(run.steps or [])
 
     for _ in range(settings.max_agent_steps):
+        await emit({"type": "thinking"})
         msg = await llm.complete_with_tools(messages, openai_tools, temperature=0.1)
 
         if not getattr(msg, "tool_calls", None):
-            run.summary = (msg.content or "").strip()
+            run.summary = _clean_summary(msg.content or "")
             break
 
         calls = _serialize_calls(msg.tool_calls)
@@ -180,6 +204,7 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict]) -> Ru
             run.steps = steps
             await db.commit()
             await _audit(db, run.id, "held", {"pending": [p["tool"] for p in run.pending]})
+            await emit({"type": "held", "run_id": run.id, "pending": run.pending})
             return run
 
         for call in calls:
@@ -190,7 +215,7 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict]) -> Ru
             if gated and run.denied:
                 result = {"denied": True, "note": "Operator denied this action. Do not retry it."}
             else:
-                result = await _run_call(db, run, call, by_name, systems, steps)
+                result = await _run_call(db, run, call, by_name, systems, steps, emit)
             messages.append(
                 {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)[:4000]}
             )
@@ -203,10 +228,11 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict]) -> Ru
     run.status = "filed"
     await db.commit()
     await _audit(db, run.id, "verdict", {"summary": run.summary, "steps": len(steps)})
+    await emit({"type": "filed", "run_id": run.id, "summary": run.summary})
     return run
 
 
-async def resolve_approval(db: AsyncSession, run: Run, approved: bool, operator: str = "operator") -> Run:
+async def resolve_approval(db: AsyncSession, run: Run, approved: bool, operator: str = "operator", emit=_noop) -> Run:
     """Human verdict on a held run. The approval itself is audited, then the
     loop resumes with the gate opened (or the actions marked denied)."""
     if run.status != "held":
@@ -240,10 +266,10 @@ async def resolve_approval(db: AsyncSession, run: Run, approved: bool, operator:
         if gated and not approved:
             result = {"denied": True, "note": "Operator denied this action. Do not retry it."}
         else:
-            result = await _run_call(db, run, call, by_name, systems, steps)
+            result = await _run_call(db, run, call, by_name, systems, steps, emit)
         messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)[:4000]}
         )
     run.steps = steps
     await db.commit()
-    return await _continue_loop(db, run, messages)
+    return await _continue_loop(db, run, messages, emit)

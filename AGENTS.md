@@ -14,7 +14,7 @@ systems, with an append-only audit trail.
 | `app/llm.py` | 7.5 | ALL model access goes through here (LiteLLM). Never call a provider SDK directly |
 | `app/ingestion.py` | 7.1, 7.2, 7.7 | OpenAPI spec → tool defs; capability evaluation (individual + joint + risks) with honest heuristic fallback when no model is reachable |
 | `app/runtime.py` | 7.5, 7.6, 7.8 | agent loop (tool-calling, max `max_agent_steps`), HTTP executor, audit writes |
-| `app/main.py` | — | FastAPI surface: `/health`, `/systems`, `/intents`, `/runs`, `/audit` |
+| `app/main.py` | — | FastAPI surface: `/health`, `/systems`, `/intents`(+`/stream`), `/runs` (+approve/deny/resolve-stream), `/audit` |
 | `sample_api/main.py` | — | Acme Commerce: the controlled dev target (orders/payments/tickets, reseeds on boot) |
 
 ## Run book
@@ -70,8 +70,9 @@ Smoke test commands are in `README.md`. The front-end deck auto-detects the engi
 ## Next steps (Phase order)
 
 1. ~~Approval enforcement~~ DONE 2026-07-06 (deck shows the held card with Approve/Deny).
-2. SSE streaming of run steps so the deck canvas animates in real time (it currently
-   animates post-hoc from the completed run).
+2. ~~SSE streaming~~ DONE 2026-07-06: `POST /intents/stream` and
+   `/runs/{id}/resolve/stream` emit thinking/executing/step/held/filed events; the deck
+   consumes them live (blocking endpoints remain as fallback).
 3. Vault: encrypted credential storage keyed per system; executor injects auth headers.
 4. ARQ + Redis job queue: move `run_intent` into workers (compose already ships Redis).
 5. Text-document ingestion (the front-end's "undocumented API" evaluation, for real).
