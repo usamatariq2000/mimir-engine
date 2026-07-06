@@ -122,6 +122,10 @@ META_EXEMPLARS = [
     "explain how this platform works",
     "which systems or APIs are connected to you",
     "how does the approval and audit process work",
+    "what does this button do",
+    "what is the button in the header",
+    "how do I replay the tutorial or start a new session",
+    "what does the landing page or deck look like",
 ]
 ACTION_EXEMPLARS = [
     "refund the failed payments from yesterday",

@@ -78,4 +78,18 @@ SECURITY = [
     "Honest current status: authentication (real user login) and the encrypted credential vault are not built yet — they are planned steps. The approval gate, audit trail, tool permissioning, live execution against a real sample system, conversation memory, and self-knowledge retrieval ARE built and working.",
 ]
 
-ALL_CHUNKS = IDENTITY + LANDING + AUTH + DECK + MONITOR + ENGINE + SECURITY
+# ── Individual deck controls (one focused fact per button) ────────────────
+CONTROLS = [
+    "The '?' button (question mark icon) in the deck header replays the interactive tutorial / walkthrough. The tutorial auto-runs on your first visit; the '?' button lets you replay that guided tour at any time.",
+    "The 'Deck' and 'Monitor' tab buttons in the deck header switch views: Deck is where you run commands, Monitor is where you watch system health, activity history, and learned knowledge.",
+    "The status chip in the deck header (near the operator name) shows how many systems are coupled and whether the engine is live. Green means the engine and model are live; it shows 'demo mode' when the engine is unreachable.",
+    "The '⏻ Log out' button in the top-right of the deck header ends your session — it plays a session-seal screen and returns you to the login page.",
+    "The 'Run' button next to the intent input (or pressing Enter) submits your typed command to Mimir. You type what you want in plain language and Mimir executes it.",
+    "The sample-intent chips shown under the intent input on the deck's calm screen are clickable example commands that fill the input, so you can try Mimir without thinking of a command yourself.",
+    "The '⟳ new session' button in the conversation panel starts a fresh conversation and clears the current context and history, so Mimir no longer remembers the current chat.",
+    "The '▼ latest' pill that appears in the conversation panel jumps you back down to the newest message after you have scrolled up into earlier history.",
+    "The '⟳ Update APIs' button on each system card in the Monitor tab rescans that system's API spec, shows a diff of new or changed endpoints, and regenerates its tools so they stay current.",
+    "The 'Approve · run it' and 'Deny' buttons appear on the ember held-run card when Mimir wants to perform a sensitive action; Approve executes it, Deny tells Mimir the operator refused.",
+]
+
+ALL_CHUNKS = IDENTITY + LANDING + AUTH + DECK + MONITOR + CONTROLS + ENGINE + SECURITY
