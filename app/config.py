@@ -1,0 +1,21 @@
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Engine configuration. Everything model-related is env-swappable so the
+    LLM provider is a deployment decision, never a code change."""
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    database_url: str = "postgresql+asyncpg://mimir:mimir@localhost:5433/mimir"
+    redis_url: str = "redis://localhost:6381/0"
+
+    llm_model: str = "ollama/qwen2.5:7b"
+    ollama_base_url: str = "http://localhost:11434"
+
+    # Agent guardrails
+    max_agent_steps: int = 8
+    tool_timeout_s: float = 15.0
+
+
+settings = Settings()

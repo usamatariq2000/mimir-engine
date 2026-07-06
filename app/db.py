@@ -1,0 +1,84 @@
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from .config import settings
+
+engine = create_async_engine(settings.database_url, echo=False)
+SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+
+def _id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class System(Base):
+    """A coupled external system (7.1). JSON columns keep per-client shape
+    flexible, per the scope's data strategy."""
+
+    __tablename__ = "systems"
+
+    id: Mapped[str] = mapped_column(String(12), primary_key=True, default=_id)
+    name: Mapped[str] = mapped_column(String(120))
+    base_url: Mapped[str] = mapped_column(String(500))
+    spec_url: Mapped[str] = mapped_column(String(500))
+    status: Mapped[str] = mapped_column(String(20), default="online")
+    capabilities: Mapped[dict] = mapped_column(JSON, default=dict)  # knowledge layer (7.7)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class Tool(Base):
+    """A generated, executable tool (7.2 + 7.3)."""
+
+    __tablename__ = "tools"
+
+    id: Mapped[str] = mapped_column(String(12), primary_key=True, default=_id)
+    system_id: Mapped[str] = mapped_column(ForeignKey("systems.id"))
+    name: Mapped[str] = mapped_column(String(120))
+    method: Mapped[str] = mapped_column(String(8))
+    path: Mapped[str] = mapped_column(String(300))
+    description: Mapped[str] = mapped_column(Text, default="")
+    parameters: Mapped[dict] = mapped_column(JSON, default=dict)  # JSON Schema
+    permission: Mapped[str] = mapped_column(String(20), default="auto")  # auto | approval
+    purpose: Mapped[str] = mapped_column(Text, default="")  # LLM capability analysis
+
+
+class Run(Base):
+    """One intent → execution record (7.5 + 7.6)."""
+
+    __tablename__ = "runs"
+
+    id: Mapped[str] = mapped_column(String(12), primary_key=True, default=_id)
+    intent: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="running")  # running|filed|failed|held
+    summary: Mapped[str] = mapped_column(Text, default="")
+    steps: Mapped[list] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+class AuditEvent(Base):
+    """Append-only causal chain (7.8). Never updated, never deleted."""
+
+    __tablename__ = "audit_events"
+
+    id: Mapped[str] = mapped_column(String(12), primary_key=True, default=_id)
+    run_id: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    kind: Mapped[str] = mapped_column(String(40))  # intent|tool_selected|call|response|error|verdict
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
+
+
+async def init_db() -> None:
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
