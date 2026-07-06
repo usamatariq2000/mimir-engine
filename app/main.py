@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import delete as sa_delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import llm
@@ -170,8 +170,8 @@ async def delete_system(system_id: str, db: AsyncSession = Depends(get_db)):
     system = await db.get(System, system_id)
     if system is None:
         raise HTTPException(404, "unknown system")
-    for t in (await db.execute(select(Tool).where(Tool.system_id == system_id))).scalars().all():
-        await db.delete(t)
+    await db.execute(sa_delete(Tool).where(Tool.system_id == system_id))
+    await db.flush()
     await db.delete(system)
     db.add(AuditEvent(kind="system_decoupled", payload={"system": system.name}))
     await db.commit()
