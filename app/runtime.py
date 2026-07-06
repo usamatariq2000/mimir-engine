@@ -41,6 +41,19 @@ SAFE_UNKNOWN = (
 )
 
 
+async def _stream_reply(messages: list[dict], emit, **extra) -> str:
+    """Stream the model's answer as token events; return the full text.
+    The deck appends each delta live, so the reply 'types' itself."""
+    await emit({"type": "reply_start"})
+    parts: list[str] = []
+    async for delta in llm.stream(messages, **extra):
+        parts.append(delta)
+        await emit({"type": "token", "text": delta})
+    full = _clean_summary("".join(parts))
+    await emit({"type": "reply_end"})
+    return full
+
+
 def _spawn_distill(run_id: str, text: str, reply: str) -> None:
     import asyncio as _asyncio
 
@@ -233,14 +246,19 @@ async def _continue_loop(db: AsyncSession, run: Run, messages: list[dict], emit=
                     "using only the tool results already in this conversation.",
                 }
             )
-            run.summary = _clean_summary(
-                await llm.complete(messages, temperature=0.1, max_tokens=400)
-            )
+            run.summary = await _stream_reply(messages, emit, temperature=0.1, max_tokens=400)
             break
         msg = await llm.complete_with_tools(messages, openai_tools, temperature=0.1)
 
         if not getattr(msg, "tool_calls", None):
-            run.summary = _clean_summary(msg.content or "")
+            # the model is answering, not acting — stream that answer as it lands
+            run.summary = await _stream_reply(
+                messages + [{"role": "system", "content": "Summarize what you did (or answer) "
+                             "in clean Markdown — short paragraphs, **bold**, lists where useful."}],
+                emit,
+                temperature=0.1,
+                max_tokens=500,
+            )
             break
 
         calls = _serialize_calls(msg.tool_calls)
@@ -399,12 +417,13 @@ async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop
                 "role": "system",
                 "content": "Answer ONLY from these documented facts about the system:\n"
                 + "\n".join(f"- {c}" for c in chunks)
-                + "\nAnswer in plain text. If the facts above do not fully cover the "
-                "question, say what you do know and that the rest is not documented. "
-                "Never invent features, buttons, or behavior.",
+                + "\nFormat your answer in clean Markdown: use short paragraphs, **bold** for "
+                "key terms, and numbered or bulleted lists where it helps. If the facts above "
+                "do not fully cover the question, say what you do know and that the rest is not "
+                "documented. Never invent features, buttons, or behavior.",
             }
         ]
-        reply = _clean_summary(await llm.complete(grounded_msg, temperature=0.2, max_tokens=400))
+        reply = await _stream_reply(grounded_msg, emit, temperature=0.2, max_tokens=500)
         run.summary, run.status, run.messages = reply, "filed", messages + [
             {"role": "assistant", "content": reply}
         ]
