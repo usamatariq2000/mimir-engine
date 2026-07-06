@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import llm
 from .config import settings
-from . import knowledge
+from . import knowledge, vault
 from .db import AuditEvent, ChatSession, Memory, Run, System, Tool
 
 Emit = "callable[[dict], typing.Awaitable[None]] | None"
@@ -113,14 +113,19 @@ async def _execute(db: AsyncSession, run_id: str, tool: Tool, system: System, ar
 
     url = system.base_url.rstrip("/") + path
     started = time.monotonic()
+    # Inject credentials from the vault HERE — the single place secrets live at
+    # call time. Never audited, never returned, never in a prompt.
+    auth_headers, basic = ({}, None)
+    if system.auth_type and system.auth_type != "none" and system.auth_enc:
+        auth_headers, basic = vault.injection_for(system.auth_type, vault.decrypt_credential(system.auth_enc))
     await _audit(db, run_id, "call", {"tool": tool.name, "url": url, "args": args})
 
     try:
         async with httpx.AsyncClient(timeout=settings.tool_timeout_s) as client:
             if tool.method == "GET":
-                resp = await client.get(url, params=args)
+                resp = await client.get(url, params=args, headers=auth_headers, auth=basic)
             else:
-                resp = await client.request(tool.method, url, json=args)
+                resp = await client.request(tool.method, url, json=args, headers=auth_headers, auth=basic)
         elapsed_ms = int((time.monotonic() - started) * 1000)
         try:
             body = resp.json()

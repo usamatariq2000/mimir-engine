@@ -8,7 +8,7 @@ import random
 import uuid
 from datetime import date, timedelta
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel
 
 app = FastAPI(
@@ -63,6 +63,14 @@ class Refund(BaseModel):
 
 class Reply(BaseModel):
     body: str
+
+
+# A deliberately protected endpoint to prove the vault injects credentials.
+@app.get("/secure/status", summary="Protected status check — requires a bearer token")
+def secure_status(authorization: str | None = Header(None)):
+    if authorization != "Bearer acme-secret-token":
+        raise HTTPException(401, "missing or invalid bearer token")
+    return {"secure": True, "message": "authenticated access granted", "tier": "premium"}
 
 
 # ── orders ───────────────────────────────────────────────────────────────

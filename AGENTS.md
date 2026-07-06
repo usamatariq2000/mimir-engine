@@ -11,6 +11,7 @@ systems, with an append-only audit trail.
 |---|---|---|
 | `app/config.py` | — | env-driven settings; the LLM is a deployment decision |
 | `app/auth.py` | 7.4 | argon2 password hashing + stateless JWT; `current_user` dependency guards every operational endpoint |
+| `app/vault.py` | 7.4 | Fernet-encrypted per-system credentials; `injection_for` builds auth headers for the executor. Schemes: bearer, api_key, basic (OAuth2 client-creds next) |
 | `app/db.py` | 7.3, 7.8 | SQLAlchemy async models: `systems`, `tools`, `runs`, `audit_events` (JSONB) |
 | `app/llm.py` | 7.5 | ALL model access goes through here (LiteLLM). Never call a provider SDK directly |
 | `app/ingestion.py` | 7.1, 7.2, 7.7 | OpenAPI spec → tool defs; capability evaluation (individual + joint + risks) with honest heuristic fallback when no model is reachable |
@@ -51,8 +52,11 @@ Smoke test commands are in `README.md`. The front-end deck auto-detects the engi
 2. **Every operational endpoint requires a valid JWT** (`Depends(auth.current_user)`); only
    /health and /auth/* are open. The authenticated user's email is stamped on `runs.operator`
    and into audit events — approvals are attributable to a real person.
-3. **The model never sees credentials.** Secrets belong in the executor (`_execute`), injected
-   per-request. There is no code path that puts a key into a prompt; keep it that way.
+3. **The model never sees credentials.** Secrets are Fernet-encrypted in `systems.auth_enc`,
+   decrypted ONLY in the executor (`_execute`) at call time via `vault.injection_for`, and
+   never returned by any endpoint, logged, or placed in a prompt. `/systems/{id}` exposes
+   `auth_type` only. Verified: a bearer-protected endpoint returns 200 through the executor
+   and the token never appears in any API payload.
 4. **Audit before action**: `_audit()` commits the `call` event before the HTTP request fires.
 5. **Provider-agnostic**: all model calls via `app/llm.py`; switching models must remain an
    env-var-only change (`LLM_MODEL`, plus provider key/base-url vars).

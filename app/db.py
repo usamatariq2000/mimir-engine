@@ -46,6 +46,8 @@ class System(Base):
     base_url: Mapped[str] = mapped_column(String(500))
     spec_url: Mapped[str] = mapped_column(String(500))
     status: Mapped[str] = mapped_column(String(20), default="online")
+    auth_type: Mapped[str] = mapped_column(String(20), default="none")  # none|bearer|api_key|basic
+    auth_enc: Mapped[str] = mapped_column(Text, default="")  # Fernet-encrypted credential blob
     capabilities: Mapped[dict] = mapped_column(JSON, default=dict)  # knowledge layer (7.7)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 

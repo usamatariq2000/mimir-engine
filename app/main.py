@@ -21,7 +21,7 @@ from pydantic import BaseModel
 from sqlalchemy import delete as sa_delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import auth, knowledge, llm
+from . import auth, knowledge, llm, vault
 from .db import AuditEvent, ChatSession, Memory, Run, SessionLocal, System, Tool, User, init_db
 from .ingestion import evaluate_capabilities, ingest_spec
 from .runtime import converse, resolve_approval, run_intent
@@ -81,10 +81,20 @@ async def get_db():
         yield session
 
 
+class AuthConfig(BaseModel):
+    type: str = "none"  # none | bearer | api_key | basic
+    token: str | None = None
+    header: str | None = None
+    value: str | None = None
+    username: str | None = None
+    password: str | None = None
+
+
 class CoupleSystem(BaseModel):
     name: str
     spec_url: str
     base_url: str
+    auth: AuthConfig | None = None
 
 
 class Register(BaseModel):
@@ -154,8 +164,24 @@ async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db), 
 
     capabilities = await evaluate_capabilities(spec, tool_defs)
 
+    auth_type = "none"
+    auth_enc = ""
+    if body.auth and body.auth.type in vault.SCHEMES and body.auth.type != "none":
+        auth_type = body.auth.type
+        cred = {
+            k: v
+            for k, v in body.auth.model_dump().items()
+            if k != "type" and v is not None
+        }
+        auth_enc = vault.encrypt_credential(cred)
+
     system = System(
-        name=body.name, base_url=body.base_url, spec_url=body.spec_url, capabilities=capabilities
+        name=body.name,
+        base_url=body.base_url,
+        spec_url=body.spec_url,
+        capabilities=capabilities,
+        auth_type=auth_type,
+        auth_enc=auth_enc,
     )
     db.add(system)
     await db.flush()
@@ -234,6 +260,7 @@ async def get_system(system_id: str, db: AsyncSession = Depends(get_db), user: U
         "id": system.id,
         "name": system.name,
         "base_url": system.base_url,
+        "auth_type": system.auth_type,
         "capabilities": system.capabilities,
         "tools": [
             {

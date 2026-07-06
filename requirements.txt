@@ -9,3 +9,4 @@ litellm>=1.55
 python-dotenv>=1.0
 pyjwt>=2.10
 argon2-cffi>=23.1
+cryptography>=44.0

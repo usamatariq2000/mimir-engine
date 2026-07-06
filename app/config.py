@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     # Auth (dev default; override JWT_SECRET in .env for anything real)
     jwt_secret: str = "dev-only-change-me-in-production"
     jwt_expiry_hours: int = 168  # 7 days
+    vault_key: str = ""  # falls back to jwt_secret in dev; set a strong value in prod
 
 
 settings = Settings()
