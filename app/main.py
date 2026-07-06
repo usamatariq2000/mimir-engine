@@ -134,15 +134,47 @@ async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db)):
 
 @app.get("/systems")
 async def list_systems(db: AsyncSession = Depends(get_db)):
+    import httpx
+
     systems = (await db.execute(select(System))).scalars().all()
     counts = {
         s.id: len((await db.execute(select(Tool).where(Tool.system_id == s.id))).scalars().all())
         for s in systems
     }
-    return [
-        {"id": s.id, "name": s.name, "status": s.status, "tool_count": counts[s.id]}
-        for s in systems
-    ]
+
+    async def ping(sys: System) -> dict:
+        """Real liveness: hit the spec URL, measure the wire."""
+        import time as _t
+
+        started = _t.monotonic()
+        try:
+            async with httpx.AsyncClient(timeout=3) as client:
+                resp = await client.get(sys.spec_url)
+            ok = resp.status_code < 500
+            latency = int((_t.monotonic() - started) * 1000)
+        except httpx.HTTPError:
+            ok, latency = False, None
+        return {
+            "id": sys.id,
+            "name": sys.name,
+            "status": "online" if ok else "offline",
+            "latency_ms": latency,
+            "tool_count": counts[sys.id],
+        }
+
+    return list(await asyncio.gather(*(ping(s) for s in systems)))
+
+
+@app.delete("/systems/{system_id}", status_code=204)
+async def delete_system(system_id: str, db: AsyncSession = Depends(get_db)):
+    system = await db.get(System, system_id)
+    if system is None:
+        raise HTTPException(404, "unknown system")
+    for t in (await db.execute(select(Tool).where(Tool.system_id == system_id))).scalars().all():
+        await db.delete(t)
+    await db.delete(system)
+    db.add(AuditEvent(kind="system_decoupled", payload={"system": system.name}))
+    await db.commit()
 
 
 @app.get("/systems/{system_id}")
@@ -292,9 +324,16 @@ async def deny_run(run_id: str, db: AsyncSession = Depends(get_db)):
 
 @app.get("/runs")
 async def list_runs(db: AsyncSession = Depends(get_db)):
-    runs = (await db.execute(select(Run).order_by(Run.created_at.desc()))).scalars().all()
+    runs = (await db.execute(select(Run).order_by(Run.created_at.desc()).limit(60))).scalars().all()
     return [
-        {"id": r.id, "intent": r.intent, "status": r.status, "summary": r.summary, "steps": r.steps}
+        {
+            "id": r.id,
+            "intent": r.intent,
+            "status": r.status,
+            "summary": r.summary,
+            "steps": r.steps,
+            "created_at": r.created_at.isoformat(),
+        }
         for r in runs
     ]
 
