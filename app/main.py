@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from sqlalchemy import delete as sa_delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from . import llm
+from . import knowledge, llm
 from .db import AuditEvent, ChatSession, Memory, Run, SessionLocal, System, Tool, init_db
 from .ingestion import evaluate_capabilities, ingest_spec
 from .runtime import converse, resolve_approval, run_intent
@@ -124,6 +124,8 @@ async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db)):
         )
     db.add(AuditEvent(kind="system_coupled", payload={"system": body.name, "tools": len(tool_defs)}))
     await db.commit()
+    tools_rows = (await db.execute(select(Tool).where(Tool.system_id == system.id))).scalars().all()
+    await knowledge.index_system(db, system, tools_rows)
     return {
         "id": system.id,
         "name": system.name,
@@ -275,6 +277,18 @@ async def get_chat(session_id: str, db: AsyncSession = Depends(get_db)):
         if m["role"] in ("user", "assistant") and m.get("content")
     ]
     return {"id": chat.id, "messages": visible}
+
+
+@app.post("/knowledge/reindex")
+async def reindex_knowledge(db: AsyncSession = Depends(get_db)):
+    """Rebuild the whole knowledge base: Mimir's self-docs + every coupled system."""
+    total = await knowledge.index_self(db)
+    for system in (await db.execute(select(System))).scalars().all():
+        tools_rows = (
+            await db.execute(select(Tool).where(Tool.system_id == system.id))
+        ).scalars().all()
+        total += await knowledge.index_system(db, system, tools_rows)
+    return {"chunks": total, "embeddings": await knowledge.embeddings_available()}
 
 
 @app.get("/memories")

@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import llm
 from .config import settings
+from . import knowledge
 from .db import AuditEvent, ChatSession, Memory, Run, System, Tool
 
 Emit = "callable[[dict], typing.Awaitable[None]] | None"
@@ -52,7 +53,10 @@ Rules of engagement:
 6. This conversation persists: use what was said and learned earlier.
 
 Durable knowledge from previous sessions:
-{memories}"""
+{memories}
+
+Knowledge relevant to the operator's current message (retrieved):
+{retrieved}"""
 
 
 async def _audit(db: AsyncSession, run_id: str | None, kind: str, payload: dict) -> None:
@@ -333,7 +337,14 @@ async def _distill_memories(run_id: str, exchange: str) -> None:
 async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop) -> Run:
     """One conversational turn. The model may reply (discussion) or act
     (tools); either way the session's context persists and grows."""
-    system_msg = {"role": "system", "content": CONVERSE_PROMPT.format(memories=await _memory_block(db))}
+    retrieved = await knowledge.retrieve(db, text, k=4)
+    system_msg = {
+        "role": "system",
+        "content": CONVERSE_PROMPT.format(
+            memories=await _memory_block(db),
+            retrieved="\n".join(f"- {r}" for r in retrieved) or "(nothing matched)",
+        ),
+    }
     if session.messages:
         messages = [system_msg] + list(session.messages)[1:]  # refresh memories in the system slot
     else:
@@ -345,7 +356,26 @@ async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop
     await db.commit()
     await _audit(db, run.id, "intent", {"text": text, "session": session.id})
 
-    run = await _continue_loop(db, run, messages, emit)
+    # Semantic router: meta-questions never enter the tool loop.
+    if await knowledge.route(text) == "meta":
+        await _audit(db, run.id, "routed", {"route": "meta"})
+        await emit({"type": "thinking"})
+        reply = _clean_summary(
+            await llm.complete(
+                messages
+                + [{"role": "system", "content": "Answer the operator's question in plain text "
+                    "using the knowledge above. Do not mention tools you would call."}],
+                temperature=0.2,
+                max_tokens=400,
+            )
+        )
+        run.summary, run.status, run.messages = reply, "filed", messages + [
+            {"role": "assistant", "content": reply}
+        ]
+        await db.commit()
+        await _audit(db, run.id, "verdict", {"summary": reply, "steps": 0})
+    else:
+        run = await _continue_loop(db, run, messages, emit)
 
     if run.status == "filed":
         session.messages = run.messages

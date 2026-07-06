@@ -13,6 +13,7 @@ systems, with an append-only audit trail.
 | `app/db.py` | 7.3, 7.8 | SQLAlchemy async models: `systems`, `tools`, `runs`, `audit_events` (JSONB) |
 | `app/llm.py` | 7.5 | ALL model access goes through here (LiteLLM). Never call a provider SDK directly |
 | `app/ingestion.py` | 7.1, 7.2, 7.7 | OpenAPI spec → tool defs; capability evaluation (individual + joint + risks) with honest heuristic fallback when no model is reachable |
+| `app/knowledge.py` | 7.7 | RAG self-knowledge: Ollama embeddings (nomic-embed-text), chunk store, cosine retrieval, semantic router. Indexes Mimir's identity + every coupled system |
 | `app/runtime.py` | 7.5, 7.6, 7.8 | agent loop (tool-calling, max `max_agent_steps`), HTTP executor, audit writes |
 | `app/main.py` | — | FastAPI surface: `/health`, `/systems`, `/intents`(+`/stream`), `/runs` (+approve/deny/resolve-stream), `/audit` |
 | `sample_api/main.py` | — | Acme Commerce: the controlled dev target (orders/payments/tickets, reseeds on boot) |
@@ -81,6 +82,25 @@ into every future system prompt). Engineering notes:
   (the approval card is the safety net), or emits tool-call JSON as prose (guarded in
   `_clean_summary`). For production feel, swap `LLM_MODEL` to a stronger model — the code
   path is identical.
+
+## Knowledge & retrieval (added 2026-07-06)
+
+The engine now KNOWS ITSELF via RAG (Retrieval-Augmented Generation), so questions like
+"what is this system?" / "what do you mean by tools?" answer correctly instead of hitting a
+void or spuriously calling tools.
+- **Chunks**: `knowledge_chunks` (kind self|system, content + JSON embedding). Mimir's
+  identity docs + each coupled system's purpose/joint-capabilities/risks/tools are embedded
+  at coupling time and via `POST /knowledge/reindex`.
+- **Retrieval**: embed the query, cosine-rank chunks, inject top-k (~4) into the converse
+  system prompt. Token-bounded — a few hundred tokens, not the whole KB.
+- **Semantic router** (`knowledge.route`): compares the query embedding to meta/action
+  exemplar phrases. `meta` → answer from knowledge with NO tools in reach (kills the small
+  model's tool-call compulsion on explain-questions); `action` → the normal agent loop.
+  Zero extra LLM calls — reuses the embedding.
+- Requires `ollama pull nomic-embed-text`. If embeddings are unreachable, retrieval falls
+  back to keyword overlap and routing defaults to `action` — degrades honestly.
+- Production upgrade path: swap the Python cosine loop for **pgvector** (ANN index); same
+  math, sublinear. This is also the substrate for the future fine-tuning dataset.
 
 ## Next steps (Phase order)
 
