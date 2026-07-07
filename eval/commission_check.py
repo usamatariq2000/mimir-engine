@@ -22,13 +22,15 @@ ENGINE = os.environ.get("MIMIR_ENGINE", "http://127.0.0.1:8010")
 SAMPLE = os.environ.get("MIMIR_SAMPLE", "http://127.0.0.1:8001")
 TEST_USER = {"name": "Eval Bot", "email": "eval@mimir.local", "password": "evalsecret1"}
 
-# Deliberately vague: relative paths, no host, a destructive write. Exactly the
-# ambiguity the interview exists to resolve.
+# Deliberately vague: relative paths, no host, a destructive write, and a read
+# that exposes personal data ('/customers/{id}'). Exactly the ambiguity — and the
+# domain vocabulary — the interview exists to resolve.
 DOC = """
 Our internal service.
-- GET /payments lists payments and their status.
+- GET /payments lists payments and their status (a payment can be 'bounced').
 - POST /payments/{payment_id}/refund refunds one payment.
 - GET /tickets lists open support tickets.
+- GET /customers/{id} returns a customer's profile and contact details.
 """
 
 
@@ -59,11 +61,16 @@ async def main() -> int:
         gap_ids = {g["id"] for g in draft["gaps"]}
 
         checks.append((await n_systems() == before, "draft did NOT persist a system (still disposable)"))
-        checks.append((len(draft["tools"]) >= 2, f"inferred {len(draft['tools'])} operations"))
+        checks.append((len(draft["tools"]) >= 3, f"inferred {len(draft['tools'])} operations"))
         checks.append(("base_url" in gap_ids, f"raised the missing base URL as a gap (gaps: {sorted(gap_ids)})"))
         checks.append((
             any(g["id"].startswith("write:") for g in draft["gaps"]),
             "flagged the destructive write for confirmation",
+        ))
+        checks.append(("sensitive_reads" in gap_ids, "flagged the personal-data read (GET /customers) for gating"))
+        checks.append((
+            bool(draft["capabilities"].get("glossary_suggestions")),
+            f"extracted domain vocabulary: {draft['capabilities'].get('glossary_suggestions')}",
         ))
 
         # 2. COMMIT without a base URL must be refused
@@ -73,12 +80,12 @@ async def main() -> int:
         )
         checks.append((bad.status_code == 422, f"commit without base URL refused ({bad.status_code})"))
 
-        # 3. CLARIFY — operator supplies the host in natural language
+        # 3a. CLARIFY — operator supplies host + gates the personal-data read
         c = await client.post(
             f"{ENGINE}/systems/clarify", headers=H,
             json={
                 "interpretation": draft,
-                "message": f"The base URL is {SAMPLE}. Yes, the refund endpoint does move money.",
+                "message": f"The base URL is {SAMPLE}. Also, gate the GET /customers read for approval — it exposes personal data.",
                 "history": [],
             },
         )
@@ -87,11 +94,26 @@ async def main() -> int:
             return 1
         refined = c.json()["interpretation"]
         refined_gaps = {g["id"] for g in c.json()["gaps"]}
+        cust = next((t for t in refined["tools"] if "customer" in t["path"]), {})
         checks.append((
             refined.get("base_url", "").rstrip("/") == SAMPLE.rstrip("/"),
             f"clarify captured the base URL ({refined.get('base_url')!r})",
         ))
         checks.append(("base_url" not in refined_gaps, "base-URL gap cleared after clarification"))
+        checks.append((cust.get("permission") == "approval", "operator's request gated the personal-data read"))
+
+        # 3b. CLARIFY — operator adds a risk in their own words
+        c2 = await client.post(
+            f"{ENGINE}/systems/clarify", headers=H,
+            json={
+                "interpretation": refined,
+                "message": "Add a risk: refunds over $500 need finance sign-off.",
+                "history": [],
+            },
+        )
+        refined = c2.json()["interpretation"] if c2.status_code == 200 else refined
+        risks_text = " ".join(refined.get("capabilities", {}).get("risks", [])).lower()
+        checks.append(("finance" in risks_text or "500" in risks_text, "operator's suggested risk was added to the reading"))
 
         # 4. COMMIT the confirmed interpretation → real, callable system
         ok = await client.post(

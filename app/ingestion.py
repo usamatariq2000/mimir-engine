@@ -196,6 +196,8 @@ async def infer_from_doc(doc: str) -> tuple[dict, list[dict]]:
 # structured patches — the operator's confirmation is the accuracy gate.
 
 _PLACEHOLDER_RE = re.compile(r"\{\s*base[_ ]?url\s*\}|<\s*host\s*>|example\.com|localhost", re.I)
+# reads whose path hints at personal/sensitive data — the operator may want them gated too
+_SENSITIVE_RE = re.compile(r"user|customer|account|person|employee|ssn|email|phone|address|payment|card|salary", re.I)
 
 
 def compute_gaps(base_url: str | None, tools: list[dict], capabilities: dict, spec: dict) -> list[dict]:
@@ -227,6 +229,28 @@ def compute_gaps(base_url: str | None, tools: list[dict], capabilities: dict, sp
                 "question": f"I read '{t['name']}' ({t['method']} {t['path']}) as a change to your data, "
                             "so I'll hold it for approval every time. Is that correct — and what exactly does it do?",
             })
+    # reads that look like they expose personal data — only writes are gated by
+    # default, so ask whether these should be held for approval too.
+    sensitive = [t["name"] for t in tools
+                 if t["method"] == "GET" and t["permission"] != "approval" and _SENSITIVE_RE.search(t["path"])]
+    if sensitive:
+        gaps.append({
+            "id": "sensitive_reads",
+            "kind": "sensitive_read",
+            "tools": sensitive,
+            "question": f"These reads may return personal or sensitive data: {', '.join(sensitive)}. "
+                        "They're auto-run right now. Do any of them need to be held for approval too?",
+        })
+    # domain vocabulary I extracted — confirm it so the agent speaks your language.
+    gs = capabilities.get("glossary_suggestions") or {}
+    if gs:
+        terms = "; ".join(f"'{k}' = {v}" for k, v in gs.items())
+        gaps.append({
+            "id": "glossary",
+            "kind": "glossary",
+            "question": f"I picked up this vocabulary from your docs — is it right, and am I missing any "
+                        f"terms your team uses? {terms}",
+        })
     if str(capabilities.get("evaluated_by", "")).startswith("heuristic"):
         gaps.append({
             "id": "purpose",
@@ -243,11 +267,16 @@ def _summarize(interp: dict) -> str:
     lines = [f"System purpose: {caps.get('system_purpose', '(unknown)')}",
              f"Base URL: {interp.get('base_url') or '(not provided)'}", "Operations:"]
     for t in interp.get("tools", []):
-        gate = "GATED-write" if t["method"] != "GET" else "read"
+        gate = "GATED" if t["permission"] == "approval" else "auto"
         lines.append(f"  - {t['name']} [{t['method']} {t['path']}] ({gate}): "
                      f"{caps.get('tools', {}).get(t['name'], t.get('description', ''))}")
     if caps.get("joint_capabilities"):
         lines.append("Joint capabilities: " + "; ".join(caps["joint_capabilities"]))
+    if caps.get("risks"):
+        lines.append("Risks: " + "; ".join(caps["risks"]))
+    gloss = {**(caps.get("glossary_suggestions") or {}), **((interp.get("context") or {}).get("glossary") or {})}
+    if gloss:
+        lines.append("Glossary: " + "; ".join(f"'{k}'={v}" for k, v in gloss.items()))
     return "\n".join(lines)
 
 
@@ -272,10 +301,13 @@ Reply with JSON only, exactly this shape:
     "system_purpose": "<set ONLY if they corrected the purpose, else omit>",
     "tools": {{"<tool_name>": {{"purpose": "<corrected purpose>", "permission": "auto|approval"}}}},
     "glossary": {{"<term>": "<meaning>"}},
+    "joint_capabilities": {{"add": ["<new workflow the operator described>"], "remove": ["<exact existing text to drop>"]}},
+    "risks": {{"add": ["<risk the operator raised>"], "remove": ["<exact existing text to drop>"]}},
     "resolved": ["<gap id the operator just answered>", ...]
   }}
 }}
-Only include patch keys the operator actually addressed. Omit everything else."""
+Only include patch keys the operator actually addressed. Omit everything else. To gate a read for
+approval, set that tool's permission to "approval". 'remove' text must match an existing item exactly."""
 
 
 def _apply_patch(interp: dict, patch: dict) -> dict:
@@ -299,6 +331,18 @@ def _apply_patch(interp: dict, patch: dict) -> dict:
     if isinstance(gloss, dict) and gloss:
         ctx = interp.setdefault("context", {})
         ctx.setdefault("glossary", {}).update({str(k): str(v) for k, v in gloss.items()})
+    for field in ("joint_capabilities", "risks"):
+        upd = patch.get(field)
+        if not isinstance(upd, dict):
+            continue
+        current = list(caps.get(field) or [])
+        for item in upd.get("remove") or []:
+            if item in current:
+                current.remove(item)
+        for item in upd.get("add") or []:
+            if isinstance(item, str) and item.strip() and item not in current:
+                current.append(item.strip())
+        caps[field] = current
     return interp
 
 
@@ -331,13 +375,16 @@ async def clarify(interp: dict, message: str, history: list[dict]) -> dict:
 
     patch = data.get("patch") or {}
     interp = _apply_patch(interp, patch)
-    resolved = set(patch.get("resolved") or [])
-    # recompute structurally (base_url now set clears its gap) then honor explicit resolves
+    # resolutions are STICKY — once the operator confirms a gap it stays closed, so
+    # confirm-type gaps (glossary, sensitive reads, dropped ops, writes) don't reappear
+    # on the next structural recompute and loop forever.
+    all_resolved = set(interp.get("resolved_gaps") or []) | set(patch.get("resolved") or [])
+    interp["resolved_gaps"] = sorted(all_resolved)
     fresh = compute_gaps(interp.get("base_url"), interp.get("tools", []), interp.get("capabilities", {}),
-                         {"_dropped": 0})  # dropped-ops gap only clears via explicit resolve
-    kept = [g for g in fresh if g["id"] not in resolved]
-    if "dropped_ops" not in resolved:
-        kept += [g for g in gaps if g["id"] == "dropped_ops"]
+                         {"_dropped": 0})  # dropped_ops isn't structurally recomputable
+    if any(g["id"] == "dropped_ops" for g in gaps):
+        fresh += [g for g in gaps if g["id"] == "dropped_ops"]
+    kept = [g for g in fresh if g["id"] not in all_resolved]
     interp["gaps"] = kept
     return {"reply": data["reply"], "interpretation": interp, "gaps": kept}
 
@@ -353,8 +400,12 @@ Respond with JSON only, exactly this shape:
   "system_purpose": "one sentence — what this system is for",
   "tools": {{"<tool_name>": "one sentence — what this specific operation does and when an agent should use it", ...}},
   "joint_capabilities": ["capability sentence combining 2+ endpoints", ...],
-  "risks": ["one-sentence risk an operator should gate", ...]
-}}"""
+  "risks": ["one-sentence risk an operator should gate", ...],
+  "glossary_suggestions": {{"<domain term an operator would say>": "<what it maps to in this system>"}}
+}}
+For glossary_suggestions: extract 2-6 business/domain terms an operator would naturally use that
+map to something concrete in this API (a status, a field, an action). Empty object if none are
+clearly implied. Do NOT invent terms the docs don't support."""
 
 
 def context_block(context: dict | None) -> str:
@@ -403,6 +454,10 @@ async def evaluate_capabilities(spec: dict, tools: list[dict], context: dict | N
         if data is not None:  # validated by contract, not just "parsed and hoped"
             data.setdefault("joint_capabilities", [])
             data.setdefault("risks", [])
+            gs = data.get("glossary_suggestions")
+            data["glossary_suggestions"] = (
+                {str(k): str(v) for k, v in gs.items()} if isinstance(gs, dict) else {}
+            )
             data["evaluated_by"] = "llm"
             return data
         # never trust unvalidated output — fall through to the honest heuristic
@@ -420,5 +475,6 @@ async def evaluate_capabilities(spec: dict, tools: list[dict], context: dict | N
             else []
         ),
         "risks": [f"{w} mutates data — held behind approval by default" for w in writes[:3]],
+        "glossary_suggestions": {},
         "evaluated_by": "heuristic (no LLM reachable — install Ollama for full analysis)",
     }
