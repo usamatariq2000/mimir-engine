@@ -221,8 +221,18 @@ accuracy gate (Doctrine #7, #12):
   DETERMINISTICALLY (model proposes, code writes — #2) and gaps are recomputed.
 - `POST /systems/commit` — the gate: persist ONLY the operator-confirmed interpretation via the
   shared `_persist_system()`; base URL required (won't commit an unexecutable system).
-Never let the commit path re-infer — it would discard the operator's corrections. Verified by
-`python -m eval.commission_check` (9/9). The deck renders this as the "commissioning terminal".
+Never let the commit path re-infer — it would discard the operator's corrections. The deck renders
+this as the "commissioning terminal".
+
+What the operator can verify/suggest (not just base URL + writes): capability eval extracts
+`glossary_suggestions` (domain vocabulary → confirmed into `context.glossary`, which feeds grounding);
+`compute_gaps` also raises a **sensitive-read** gap (GET paths matching `_SENSITIVE_RE` → offer to gate
+a PII read, since only writes gate by default) and a **glossary-confirm** gap; the clarify patch can
+edit `joint_capabilities`/`risks` (add/remove) and set any tool's `permission` (gate/un-gate a read).
+Gap resolutions are **sticky** (`interp.resolved_gaps`) so confirm-type gaps don't loop on recompute.
+Known 7B quirk: an ambiguous operator reply ("the reads are fine") can flip a permission the operator
+set in the UI — the model owns the patch; the deck's per-op toggle is a local edit that a later clarify
+turn may override. Verified by `python -m eval.commission_check` (13/13).
 
 ## Next steps (Phase order)
 
