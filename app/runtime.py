@@ -350,27 +350,27 @@ async def _distill_memories(run_id: str, exchange: str) -> None:
     prompt = (
         "From this operator↔AI exchange, extract at most 2 SHORT facts worth "
         "remembering permanently (business terms, operator preferences, corrections). "
-        'Reply ONLY a JSON array of strings, e.g. ["fact one"]. Reply [] if nothing '
-        "is durable.\n\nEXCHANGE:\n" + exchange[-3000:]
+        'Reply ONLY JSON of the form {"facts": ["fact one", "fact two"]}. Use an empty '
+        'list if nothing is durable.\n\nEXCHANGE:\n' + exchange[-3000:]
     )
     try:
-        raw = await llm.complete([{"role": "user", "content": prompt}], max_tokens=200, temperature=0)
-        import re as _re
-
-        match = _re.search(r"\[.*\]", raw, _re.DOTALL)
-        facts = json.loads(match.group(0)) if match else []
+        result = await llm.complete_json(
+            [{"role": "user", "content": prompt}],
+            validate=lambda o: (isinstance(o, dict) and isinstance(o.get("facts"), list),
+                                "must be a JSON object with a 'facts' array"),
+            max_tokens=200,
+            temperature=0,
+        )
+        facts = (result or {}).get("facts") if isinstance(result, dict) else None
         if not isinstance(facts, list):
-            return
+            return  # unvalidated → store nothing rather than garbage
         async with SessionLocal() as db:
             for f in facts[:2]:
                 if isinstance(f, str) and 8 < len(f) < 300:
                     db.add(Memory(content=f.strip(), source_run=run_id))
             await db.commit()
     except Exception:
-        import traceback
-
-        print("[distill] failed:", flush=True)
-        traceback.print_exc()
+        pass  # memory is best-effort; never break a run
 
 
 async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop, operator: str = "") -> Run:

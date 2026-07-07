@@ -48,6 +48,66 @@ async def stream(messages: list[dict], **extra):
             yield delta
 
 
+def _extract_json(text: str):
+    """Pull the first JSON value out of a model response (tolerates prose,
+    ```json fences, leading/trailing junk). Returns the parsed value or None."""
+    import json as _json
+    import re as _re
+
+    t = (text or "").strip()
+    fence = _re.search(r"```(?:json)?\s*(.*?)```", t, _re.DOTALL)
+    if fence:
+        t = fence.group(1).strip()
+    try:
+        return _json.loads(t)
+    except _json.JSONDecodeError:
+        pass
+    match = _re.search(r"(\{.*\}|\[.*\])", t, _re.DOTALL)
+    if match:
+        try:
+            return _json.loads(match.group(0))
+        except _json.JSONDecodeError:
+            return None
+    return None
+
+
+async def complete_json(
+    messages: list[dict],
+    validate=None,
+    repair_attempts: int = 2,
+    **extra,
+):
+    """Structured generation with validate-and-repair (Doctrine #4: structured
+    over parsed). Constrains the model to JSON at the API level where supported
+    (Ollama `format=json`), then validates the parsed value against `validate`
+    (a `(obj) -> (ok, reason)` predicate). On failure, feeds the model its own
+    output plus the error and re-asks — up to `repair_attempts` times. Returns
+    the validated object, or None if it never conforms (caller then refuses or
+    falls back deterministically — never trusts unvalidated output)."""
+    kw = dict(extra)
+    if settings.llm_model.startswith("ollama/"):
+        # grammar-constrained JSON: the model literally cannot emit non-JSON
+        kw.setdefault("response_format", {"type": "json_object"})
+    convo = list(messages)
+    for _ in range(repair_attempts + 1):
+        raw = await complete(convo, **kw)
+        obj = _extract_json(raw)
+        if obj is None:
+            err = "Your output was not valid JSON. Reply with ONLY a JSON value — no prose, no code fences."
+        elif validate is not None:
+            ok, reason = validate(obj)
+            err = None if ok else f"Your JSON is invalid: {reason}. Reply with ONLY corrected JSON."
+        else:
+            err = None
+        if err is None:
+            return obj
+        convo = list(messages) + [
+            {"role": "assistant", "content": (raw or "")[:2000]},
+            {"role": "user", "content": err},
+        ]
+    return None
+
+
 async def complete_with_tools(messages: list[dict], tools: list[dict], **extra):
     """One tool-calling turn. Returns the raw message (content and/or
     tool_calls) so the runtime owns the loop."""

@@ -122,16 +122,27 @@ async def evaluate_capabilities(spec: dict, tools: list[dict], context: dict | N
     )
 
     if await llm.available():
-        raw = await llm.complete(
-            [{"role": "user", "content": prompt}], temperature=0.2, max_tokens=1200
+        def _valid(obj):
+            if not isinstance(obj, dict):
+                return False, "top-level value must be a JSON object"
+            if not isinstance(obj.get("system_purpose"), str):
+                return False, "missing string field 'system_purpose'"
+            if not isinstance(obj.get("tools"), dict):
+                return False, "'tools' must be an object mapping tool name -> description"
+            return True, ""
+
+        data = await llm.complete_json(
+            [{"role": "user", "content": prompt}],
+            validate=_valid,
+            temperature=0.2,
+            max_tokens=1200,
         )
-        try:
-            match = re.search(r"\{.*\}", raw, re.DOTALL)
-            data = json.loads(match.group(0) if match else raw)
+        if data is not None:  # validated by contract, not just "parsed and hoped"
+            data.setdefault("joint_capabilities", [])
+            data.setdefault("risks", [])
             data["evaluated_by"] = "llm"
             return data
-        except (json.JSONDecodeError, AttributeError):
-            pass  # fall through to heuristic
+        # never trust unvalidated output — fall through to the honest heuristic
 
     # Heuristic fallback: honest about being spec-derived, not model-reasoned.
     reads = [t["name"] for t in tools if t["method"] == "GET"]

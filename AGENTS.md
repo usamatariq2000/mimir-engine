@@ -5,6 +5,51 @@ repo `../project-mimir` (Next.js; read its `PROJECT_SCOPE.md` for the full produ
 This service converts APIs into AI-executable tools and runs operator intents against real
 systems, with an append-only audit trail.
 
+## RULE 0 — AI Systems Engineering Doctrine (read first, enforced)
+
+**This is not an AI wrapper. The scaffolding carries the quality, not the model.** Every
+change to `runtime.py`, `knowledge.py`, `ingestion.py`, or any prompt MUST uphold these
+principles. They are the industry's proven-but-still-cutting-edge techniques for building
+reliable agentic systems on top of *any* model — including a small local one.
+
+1. **Small-model-first (capability floor).** Design and test against the weakest model
+   (`qwen2.5:7b`). If it works there, a stronger model is a free upgrade — never the
+   prerequisite. If a feature only works on a frontier model, the design is wrong: decompose,
+   constrain, verify, or route until the floor model handles it. Model IQ never patches a
+   design gap.
+2. **Code enforces; prompts request.** Hard guarantees — safety, grounding, permissions,
+   output shape — live in deterministic code (harnesses), never in a prompt the model can
+   ignore. A prompt is a suggestion; a harness is a law. (See `_route_and_run` grounding gate,
+   approval hold, repeat-call dedup.)
+3. **Eval-driven development (non-negotiable).** No change to the agent ships without running
+   `python -m eval.harness`. Behavior is a measured number, not a vibe. Every new capability
+   gets a harness case; every fixed bug gets a regression case. Report the score in the commit.
+4. **Structured over parsed.** Prefer constrained/validated generation. When you must read
+   model output, validate it against a contract and **repair-or-refuse** — never trust free
+   text. (See `llm.complete_json` validate-and-repair.)
+5. **Retrieve, don't stuff.** Context is scarce and curated: RAG top-k + distilled memory +
+   business context, token-bounded. A small model drowns in irrelevant context — relevance
+   beats volume. Cost stays flat as knowledge grows.
+6. **Route and decompose.** Classify intent (meta / action / offtopic) and break complex work
+   into small, individually-verifiable steps. A narrow, well-scoped prompt outperforms a broad
+   one on a small model by a wide margin.
+7. **Verify before commit.** Risky outputs and mutating actions pass a gate — self-check or
+   human approval — before they take effect. Generate → verify → act, never generate → act.
+8. **Ground or abstain.** The system knows what it doesn't know. Below the confidence floor it
+   refuses or asks, in code. Calibrated honesty always beats a confident guess.
+9. **Fail safe with circuit breakers.** Bounded loops, stall detection, dedup, idempotent
+   execution, timeouts. The runtime degrades honestly and never runs away.
+10. **Observability is the audit trail.** Every decision — route, retrieval hit, tool call,
+    verdict — is logged immutably. You cannot improve what you cannot trace.
+11. **Provider-agnostic, model-swappable.** All model access via `llm.py`; the model is a
+    config value. Upgrades and fallbacks are env changes, never code changes.
+12. **Grow the knowledge.** The system learns from use (memory distillation, execution
+    learnings, human confirmation). It deepens over time; it is not frozen at build.
+
+**Enforcement:** a change that touches the agent and does not (a) keep the harness green and
+(b) state which principles it upholds is incomplete. When in doubt, prefer a deterministic
+harness over a cleverer prompt.
+
 ## Architecture map
 
 | File | Scope component | Responsibility |
@@ -13,7 +58,7 @@ systems, with an append-only audit trail.
 | `app/auth.py` | 7.4 | argon2 password hashing + stateless JWT; `current_user` dependency guards every operational endpoint |
 | `app/vault.py` | 7.4 | Fernet-encrypted per-system credentials; `injection_for` builds auth headers for the executor. Schemes: bearer, api_key, basic (OAuth2 client-creds next) |
 | `app/db.py` | 7.3, 7.8 | SQLAlchemy async models: `systems`, `tools`, `runs`, `audit_events` (JSONB) |
-| `app/llm.py` | 7.5 | ALL model access goes through here (LiteLLM). Never call a provider SDK directly |
+| `app/llm.py` | 7.5 | ALL model access via LiteLLM. `complete_json` = structured generation (Ollama json mode) + validate-and-repair (Doctrine #4). Never call a provider SDK directly |
 | `app/ingestion.py` | 7.1, 7.2, 7.7 | OpenAPI spec → tool defs; capability evaluation (+ business context/glossary injection via `context_block`); heuristic fallback |
 | `app/knowledge.py` | 7.7 | RAG: embeddings, chunk store, scored retrieval, semantic router, GROUNDING HARNESS |
 | `app/self_knowledge.py` | 7.7 | The full self-knowledge corpus (~44 chunks): every frontend page/button/design feature + backend capability. Edit here, then POST /knowledge/reindex |
