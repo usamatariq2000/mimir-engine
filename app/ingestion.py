@@ -180,9 +180,166 @@ async def infer_from_doc(doc: str) -> tuple[dict, list[dict]]:
     if data is None:  # never trust unvalidated output
         return {"info": {"title": "Undocumented system"}}, []
 
-    tools = [t for op in data["operations"] if (t := _tool_from_operation(op))]
-    spec = {"info": {"title": data.get("title") or "Undocumented system"}}
+    raw_ops = data["operations"]
+    tools = [t for op in raw_ops if (t := _tool_from_operation(op))]
+    # ops the model surfaced but we couldn't parse into a callable tool — surfaced
+    # as a gap so the operator knows something was seen but dropped (no silent loss).
+    dropped = len(raw_ops) - len(tools)
+    spec = {"info": {"title": data.get("title") or "Undocumented system"}, "_dropped": dropped}
     return spec, tools
+
+
+# ── Commissioning: verify-before-commit onboarding (Doctrine #7, #12) ────────────
+# A draft interpretation is inferred, its low-confidence points are turned into
+# targeted questions, and NOTHING is persisted until the operator confirms. Code
+# decides what is uncertain; the model only phrases the questions and proposes
+# structured patches — the operator's confirmation is the accuracy gate.
+
+_PLACEHOLDER_RE = re.compile(r"\{\s*base[_ ]?url\s*\}|<\s*host\s*>|example\.com|localhost", re.I)
+
+
+def compute_gaps(base_url: str | None, tools: list[dict], capabilities: dict, spec: dict) -> list[dict]:
+    """Code-identified low-confidence items → targeted questions. This is the
+    grounding: the model doesn't decide what it's unsure about, the code does."""
+    gaps: list[dict] = []
+    bu = (base_url or "").strip()
+    if not bu or _PLACEHOLDER_RE.search(bu):
+        gaps.append({
+            "id": "base_url",
+            "kind": "base_url_missing",
+            "question": "I don't have a real host to execute against — the docs only give relative "
+                        "paths. What is the base URL (e.g. https://api.vendor.com)? I won't guess one.",
+        })
+    dropped = spec.get("_dropped", 0)
+    if dropped:
+        gaps.append({
+            "id": "dropped_ops",
+            "kind": "unparsed_ops",
+            "question": f"I saw about {dropped} operation(s) in your notes I couldn't parse into a "
+                        "clean endpoint. Can you restate them as 'METHOD /path — what it does'?",
+        })
+    for t in tools:
+        if t["method"] != "GET":
+            gaps.append({
+                "id": f"write:{t['name']}",
+                "kind": "destructive_write",
+                "tool": t["name"],
+                "question": f"I read '{t['name']}' ({t['method']} {t['path']}) as a change to your data, "
+                            "so I'll hold it for approval every time. Is that correct — and what exactly does it do?",
+            })
+    if str(capabilities.get("evaluated_by", "")).startswith("heuristic"):
+        gaps.append({
+            "id": "purpose",
+            "kind": "weak_purpose",
+            "question": "I couldn't reach the model to analyse this system, so my summary is only "
+                        "spec-derived. In one line, what is this system for?",
+        })
+    return gaps
+
+
+def _summarize(interp: dict) -> str:
+    """Compact text view of the interpretation for the model to reason over."""
+    caps = interp.get("capabilities", {})
+    lines = [f"System purpose: {caps.get('system_purpose', '(unknown)')}",
+             f"Base URL: {interp.get('base_url') or '(not provided)'}", "Operations:"]
+    for t in interp.get("tools", []):
+        gate = "GATED-write" if t["method"] != "GET" else "read"
+        lines.append(f"  - {t['name']} [{t['method']} {t['path']}] ({gate}): "
+                     f"{caps.get('tools', {}).get(t['name'], t.get('description', ''))}")
+    if caps.get("joint_capabilities"):
+        lines.append("Joint capabilities: " + "; ".join(caps["joint_capabilities"]))
+    return "\n".join(lines)
+
+
+CLARIFY_PROMPT = """You are commissioning a newly-connected system with its operator. You inferred
+this interpretation from their API docs; now you are confirming it is correct before anything is
+saved. Be precise and grounded — never invent endpoints or facts the operator didn't give you.
+
+Current interpretation:
+{summary}
+
+Still unconfirmed:
+{gaps}
+
+The operator just said:
+"{message}"
+
+Reply with JSON only, exactly this shape:
+{{
+  "reply": "one or two sentences — acknowledge what they clarified, and ask the single most important remaining question (or confirm you're ready if nothing remains)",
+  "patch": {{
+    "base_url": "<set ONLY if they gave a host, else omit>",
+    "system_purpose": "<set ONLY if they corrected the purpose, else omit>",
+    "tools": {{"<tool_name>": {{"purpose": "<corrected purpose>", "permission": "auto|approval"}}}},
+    "glossary": {{"<term>": "<meaning>"}},
+    "resolved": ["<gap id the operator just answered>", ...]
+  }}
+}}
+Only include patch keys the operator actually addressed. Omit everything else."""
+
+
+def _apply_patch(interp: dict, patch: dict) -> dict:
+    """Apply the model's proposed patch deterministically (code enforces — #2)."""
+    caps = interp.setdefault("capabilities", {})
+    if isinstance(patch.get("base_url"), str) and patch["base_url"].strip():
+        interp["base_url"] = patch["base_url"].strip()
+    if isinstance(patch.get("system_purpose"), str) and patch["system_purpose"].strip():
+        caps["system_purpose"] = patch["system_purpose"].strip()
+    tool_names = {t["name"] for t in interp.get("tools", [])}
+    for name, upd in (patch.get("tools") or {}).items():
+        if name not in tool_names or not isinstance(upd, dict):
+            continue
+        if isinstance(upd.get("purpose"), str) and upd["purpose"].strip():
+            caps.setdefault("tools", {})[name] = upd["purpose"].strip()
+        if upd.get("permission") in ("auto", "approval"):
+            for t in interp["tools"]:
+                if t["name"] == name:
+                    t["permission"] = upd["permission"]
+    gloss = patch.get("glossary")
+    if isinstance(gloss, dict) and gloss:
+        ctx = interp.setdefault("context", {})
+        ctx.setdefault("glossary", {}).update({str(k): str(v) for k, v in gloss.items()})
+    return interp
+
+
+async def clarify(interp: dict, message: str, history: list[dict]) -> dict:
+    """One commissioning turn: model proposes a reply + structured patch, code
+    applies it, gaps are recomputed. Returns {reply, interpretation, gaps}."""
+    gaps = interp.get("gaps", [])
+    gap_text = "\n".join(f"  - [{g['id']}] {g['question']}" for g in gaps) or "  (nothing — ready to commit)"
+    prompt = CLARIFY_PROMPT.format(summary=_summarize(interp), gaps=gap_text, message=message[:1000])
+
+    def _valid(obj):
+        if not isinstance(obj, dict):
+            return False, "top-level must be a JSON object"
+        if not isinstance(obj.get("reply"), str):
+            return False, "missing string field 'reply'"
+        if not isinstance(obj.get("patch", {}), dict):
+            return False, "'patch' must be an object"
+        return True, ""
+
+    data = await llm.complete_json(
+        [{"role": "system", "content": "You confirm inferred API interpretations with operators."}]
+        + history[-6:]
+        + [{"role": "user", "content": prompt}],
+        validate=_valid,
+        temperature=0.2,
+        max_tokens=700,
+    )
+    if data is None:  # honest degrade — no unvalidated output applied
+        return {"reply": "I didn't catch that cleanly — can you restate it?", "interpretation": interp, "gaps": gaps}
+
+    patch = data.get("patch") or {}
+    interp = _apply_patch(interp, patch)
+    resolved = set(patch.get("resolved") or [])
+    # recompute structurally (base_url now set clears its gap) then honor explicit resolves
+    fresh = compute_gaps(interp.get("base_url"), interp.get("tools", []), interp.get("capabilities", {}),
+                         {"_dropped": 0})  # dropped-ops gap only clears via explicit resolve
+    kept = [g for g in fresh if g["id"] not in resolved]
+    if "dropped_ops" not in resolved:
+        kept += [g for g in gaps if g["id"] == "dropped_ops"]
+    interp["gaps"] = kept
+    return {"reply": data["reply"], "interpretation": interp, "gaps": kept}
 
 
 EVAL_PROMPT = """You are evaluating an API that has just been connected to an AI execution layer.

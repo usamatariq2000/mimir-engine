@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import auth, knowledge, llm, vault
 from .db import AuditEvent, ChatSession, Memory, Run, SessionLocal, System, Tool, User, init_db
+from . import ingestion
 from .ingestion import evaluate_capabilities, infer_from_doc, ingest_spec
 from .runtime import converse, resolve_approval, run_intent
 
@@ -104,6 +105,28 @@ class CoupleSystem(BaseModel):
     context: BusinessContext | None = None
 
 
+class DraftSystem(BaseModel):
+    """Commissioning step 1 input — same sources as CoupleSystem, but base_url
+    is optional here because eliciting it is often the point of the interview."""
+    name: str
+    base_url: str | None = None
+    spec_url: str | None = None
+    doc: str | None = None
+    context: BusinessContext | None = None
+
+
+class ClarifyDraft(BaseModel):
+    interpretation: dict            # the current draft, round-tripped by the client
+    message: str                    # operator's natural-language reply
+    history: list[dict] = []        # prior {role, content} turns
+
+
+class CommitSystem(BaseModel):
+    name: str
+    interpretation: dict            # the operator-confirmed draft
+    auth: AuthConfig | None = None
+
+
 class Register(BaseModel):
     name: str
     email: str
@@ -163,14 +186,44 @@ async def me(user: User = Depends(auth.current_user)):
     return {"id": user.id, "email": user.email, "name": user.name}
 
 
-@app.post("/systems", status_code=201)
-async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
+def _encode_auth(cfg: "AuthConfig | None") -> tuple[str, str]:
+    """(auth_type, encrypted blob) from an auth config — '' blob if none."""
+    if cfg and cfg.type in vault.SCHEMES and cfg.type != "none":
+        cred = {k: v for k, v in cfg.model_dump().items() if k != "type" and v is not None}
+        return cfg.type, vault.encrypt_credential(cred)
+    return "none", ""
+
+
+async def _persist_system(
+    db: AsyncSession, *, name: str, base_url: str, spec_url: str,
+    tool_defs: list[dict], capabilities: dict, ctx: dict, auth_cfg,
+) -> dict:
+    """Create the System + Tool rows, audit, and index knowledge. Shared by the
+    one-shot couple path and the commissioning commit — one place builds systems."""
+    auth_type, auth_enc = _encode_auth(auth_cfg)
+    system = System(
+        name=name, base_url=base_url, spec_url=spec_url or "",
+        capabilities=capabilities, auth_type=auth_type, auth_enc=auth_enc, context=ctx,
+    )
+    db.add(system)
+    await db.flush()
+    for t in tool_defs:
+        db.add(Tool(system_id=system.id, purpose=capabilities.get("tools", {}).get(t["name"], ""), **t))
+    db.add(AuditEvent(kind="system_coupled", payload={"system": name, "tools": len(tool_defs)}))
+    await db.commit()
+    tools_rows = (await db.execute(select(Tool).where(Tool.system_id == system.id))).scalars().all()
+    await knowledge.index_system(db, system, tools_rows)
+    return {"id": system.id, "name": system.name, "tool_count": len(tool_defs), "capabilities": capabilities}
+
+
+async def _draft_from_source(body: "CoupleSystem | DraftSystem") -> tuple[dict, list[dict]]:
+    """spec_url OR doc → (spec, tool_defs). Raises 422 with a clear reason."""
     if body.spec_url:
         try:
-            spec, tool_defs = await ingest_spec(body.spec_url)
+            return await ingest_spec(body.spec_url)
         except Exception as exc:
             raise HTTPException(422, f"Could not ingest spec: {exc}") from exc
-    elif body.doc:
+    if body.doc:
         spec, tool_defs = await infer_from_doc(body.doc)
         if not tool_defs:
             raise HTTPException(
@@ -178,52 +231,64 @@ async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db), 
                 "Could not infer any operations from the document. Provide clearer docs "
                 "listing endpoints/methods, or connect an OpenAPI spec URL.",
             )
-    else:
-        raise HTTPException(422, "Provide either spec_url (documented) or doc (undocumented).")
+        return spec, tool_defs
+    raise HTTPException(422, "Provide either spec_url (documented) or doc (undocumented).")
 
+
+@app.post("/systems", status_code=201)
+async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
+    """One-shot couple (used by the documented/OpenAPI path)."""
+    spec, tool_defs = await _draft_from_source(body)
     ctx = body.context.model_dump(exclude_none=True) if body.context else {}
     capabilities = await evaluate_capabilities(spec, tool_defs, ctx)
-
-    auth_type = "none"
-    auth_enc = ""
-    if body.auth and body.auth.type in vault.SCHEMES and body.auth.type != "none":
-        auth_type = body.auth.type
-        cred = {
-            k: v
-            for k, v in body.auth.model_dump().items()
-            if k != "type" and v is not None
-        }
-        auth_enc = vault.encrypt_credential(cred)
-
-    system = System(
-        name=body.name,
-        base_url=body.base_url,
-        spec_url=body.spec_url or "",  # doc-based systems have no spec URL
-        capabilities=capabilities,
-        auth_type=auth_type,
-        auth_enc=auth_enc,
-        context=ctx,
+    return await _persist_system(
+        db, name=body.name, base_url=body.base_url, spec_url=body.spec_url or "",
+        tool_defs=tool_defs, capabilities=capabilities, ctx=ctx, auth_cfg=body.auth,
     )
-    db.add(system)
-    await db.flush()
-    for t in tool_defs:
-        db.add(
-            Tool(
-                system_id=system.id,
-                purpose=capabilities.get("tools", {}).get(t["name"], ""),
-                **t,
-            )
-        )
-    db.add(AuditEvent(kind="system_coupled", payload={"system": body.name, "tools": len(tool_defs)}))
-    await db.commit()
-    tools_rows = (await db.execute(select(Tool).where(Tool.system_id == system.id))).scalars().all()
-    await knowledge.index_system(db, system, tools_rows)
+
+
+@app.post("/systems/draft")
+async def draft_system(body: DraftSystem, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
+    """Commissioning step 1 — infer an interpretation and its open questions.
+    NOTHING is persisted; the returned draft is round-tripped by the client and
+    only committed after the operator confirms it (verify-before-commit)."""
+    spec, tool_defs = await _draft_from_source(body)
+    ctx = body.context.model_dump(exclude_none=True) if body.context else {}
+    capabilities = await evaluate_capabilities(spec, tool_defs, ctx)
+    gaps = ingestion.compute_gaps(body.base_url, tool_defs, capabilities, spec)
     return {
-        "id": system.id,
-        "name": system.name,
-        "tool_count": len(tool_defs),
+        "name": body.name,
+        "title": spec.get("info", {}).get("title", body.name),
+        "base_url": body.base_url or "",
+        "tools": tool_defs,
         "capabilities": capabilities,
+        "context": ctx,
+        "gaps": gaps,
     }
+
+
+@app.post("/systems/clarify")
+async def clarify_draft(body: ClarifyDraft, user: User = Depends(auth.current_user)):
+    """Commissioning step 2 — one confirmation turn. The model proposes a reply +
+    structured patch; code applies it and recomputes the open questions."""
+    return await ingestion.clarify(body.interpretation, body.message, body.history)
+
+
+@app.post("/systems/commit", status_code=201)
+async def commit_system(body: CommitSystem, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
+    """Commissioning step 3 — the gate. Persist the operator-confirmed interpretation."""
+    interp = body.interpretation
+    base_url = (interp.get("base_url") or "").strip()
+    tool_defs = interp.get("tools") or []
+    if not base_url:
+        raise HTTPException(422, "A base URL is required to execute against — confirm it before committing.")
+    if not tool_defs:
+        raise HTTPException(422, "No operations to commit.")
+    return await _persist_system(
+        db, name=body.name, base_url=base_url, spec_url="",
+        tool_defs=tool_defs, capabilities=interp.get("capabilities", {}),
+        ctx=interp.get("context") or {}, auth_cfg=body.auth,
+    )
 
 
 @app.get("/systems")
