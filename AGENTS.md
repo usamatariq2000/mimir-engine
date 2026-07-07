@@ -117,6 +117,19 @@ void or spuriously calling tools.
 - Production upgrade path: swap the Python cosine loop for **pgvector** (ANN index); same
   math, sublinear. This is also the substrate for the future fine-tuning dataset.
 
+## Accuracy harness (added 2026-07-07)
+
+`python -m eval.harness` scores the agent against `eval/cases.py` (categories: action, read,
+meta, grounding, safety). It resets the sample API per case, runs the intent, auto-approves
+held writes (exercising the gate), checks world state + reply, and writes `eval/scorecard.json`.
+Baseline: **8/8 (100%) on qwen2.5:7b**. Re-run after any change to `runtime.py`/`knowledge.py`
+or when swapping `LLM_MODEL` — this is how model/prompt changes are judged, not by eyeballing.
+
+IMPORTANT ARCHITECTURE NOTE (bug the harness caught): the router + grounding harness live in
+`_route_and_run`, which BOTH `run_intent` (/intents) and `converse` (/chat) call. Never add a
+new "run a message" path that skips `_route_and_run` — that reintroduces the hallucination
+backdoor (the harness scored 50% when /intents bypassed routing).
+
 ## Next steps (Phase order)
 
 1. ~~Approval enforcement~~ DONE 2026-07-06 (deck shows the held card with Approve/Deny).

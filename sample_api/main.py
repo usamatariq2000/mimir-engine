@@ -17,43 +17,56 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# ── seed data ────────────────────────────────────────────────────────────
-random.seed(7)
+# ── seed data (deterministic; /reset re-runs this so eval starts clean) ────
 ORDERS: dict[str, dict] = {}
 PAYMENTS: dict[str, dict] = {}
 TICKETS: dict[str, dict] = {}
 
-for i in range(30):
-    oid = f"ord_{1000 + i}"
-    pid = f"pay_{1000 + i}"
-    failed = i % 5 == 0
-    day = (date.today() - timedelta(days=random.randint(0, 3))).isoformat()
-    ORDERS[oid] = {
-        "id": oid,
-        "customer": f"customer{i}@example.com",
-        "total": round(random.uniform(20, 300), 2),
-        "status": "paid" if not failed else "payment_failed",
-        "date": day,
-        "payment_id": pid,
-    }
-    PAYMENTS[pid] = {
-        "id": pid,
-        "order_id": oid,
-        "amount": ORDERS[oid]["total"],
-        "status": "failed" if failed else "succeeded",
-        "date": day,
-        "refunded": False,
-    }
 
-for i in range(8):
-    tid = f"tic_{100 + i}"
-    TICKETS[tid] = {
-        "id": tid,
-        "customer": f"customer{i}@example.com",
-        "subject": random.choice(["Where is my order?", "Refund please", "Wrong item"]),
-        "status": "open" if i % 3 else "resolved",
-        "replies": [],
-    }
+def seed() -> None:
+    random.seed(7)
+    ORDERS.clear()
+    PAYMENTS.clear()
+    TICKETS.clear()
+    for i in range(30):
+        oid = f"ord_{1000 + i}"
+        pid = f"pay_{1000 + i}"
+        failed = i % 5 == 0
+        day = (date.today() - timedelta(days=random.randint(0, 3))).isoformat()
+        ORDERS[oid] = {
+            "id": oid,
+            "customer": f"customer{i}@example.com",
+            "total": round(random.uniform(20, 300), 2),
+            "status": "paid" if not failed else "payment_failed",
+            "date": day,
+            "payment_id": pid,
+        }
+        PAYMENTS[pid] = {
+            "id": pid,
+            "order_id": oid,
+            "amount": ORDERS[oid]["total"],
+            "status": "failed" if failed else "succeeded",
+            "date": day,
+            "refunded": False,
+        }
+    for i in range(8):
+        tid = f"tic_{100 + i}"
+        TICKETS[tid] = {
+            "id": tid,
+            "customer": f"customer{i}@example.com",
+            "subject": ["Where is my order?", "Refund please", "Wrong item"][i % 3],
+            "status": "open" if i % 3 else "resolved",
+            "replies": [],
+        }
+
+
+seed()
+
+
+@app.post("/reset", include_in_schema=False)
+def reset():
+    seed()
+    return {"reset": True, "failed_payments": sum(1 for p in PAYMENTS.values() if p["status"] == "failed")}
 
 
 class Refund(BaseModel):

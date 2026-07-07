@@ -166,7 +166,9 @@ async def run_intent(db: AsyncSession, intent: str, emit=_noop, operator: str = 
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": intent},
     ]
-    run = await _continue_loop(db, run, messages, emit)
+    # same router + grounding harness the conversational path uses — so /intents
+    # is not a hallucination backdoor around the knowledge/grounding layer.
+    run = await _route_and_run(db, run, intent, messages, emit)
     if run.status == "filed":
         await emit({"type": "filed", "run_id": run.id, "summary": run.summary})
     return run
@@ -393,52 +395,7 @@ async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop
     await db.commit()
     await _audit(db, run.id, "intent", {"text": text, "session": session.id, "operator": operator})
 
-    # ── Semantic router + GROUNDING HARNESS (code, not prompt) ──
-    route = await knowledge.route(text)
-    await _audit(db, run.id, "routed", {"route": route})
-
-    async def _safe_refusal() -> Run:
-        """Deterministic exit — the model is never asked, so it cannot invent."""
-        run.summary, run.status = SAFE_UNKNOWN, "filed"
-        run.messages = messages + [{"role": "assistant", "content": SAFE_UNKNOWN}]
-        await db.commit()
-        await _audit(db, run.id, "verdict", {"summary": SAFE_UNKNOWN, "steps": 0, "grounded": False})
-        await emit({"type": "filed", "run_id": run.id, "summary": SAFE_UNKNOWN})
-        return run
-
-    if route == "offtopic":
-        return await _safe_refusal()
-
-    if route == "meta":
-        # Retrieve with confidence. If nothing clears the floor we do NOT ask
-        # the model — refusing to call it cannot be overridden by a bad answer.
-        chunks, grounded = await knowledge.grounded_context(db, text)
-        if not grounded:
-            return await _safe_refusal()
-
-        await emit({"type": "thinking"})
-        grounded_msg = messages + [
-            {
-                "role": "system",
-                "content": "Answer ONLY from these documented facts about the system:\n"
-                + "\n".join(f"- {c}" for c in chunks)
-                + "\nFormat your answer in clean Markdown: use short paragraphs, **bold** for "
-                "key terms, and numbered or bulleted lists where it helps. If the facts above "
-                "do not fully cover the question, say what you do know and that the rest is not "
-                "documented. Never invent features, buttons, or behavior.",
-            }
-        ]
-        reply = await _stream_reply(grounded_msg, emit, temperature=0.2, max_tokens=500)
-        run.summary, run.status, run.messages = reply, "filed", messages + [
-            {"role": "assistant", "content": reply}
-        ]
-        await db.commit()
-        await _audit(db, run.id, "verdict", {"summary": reply, "steps": 0, "grounded": True})
-        await emit({"type": "filed", "run_id": run.id, "summary": reply})
-        _spawn_distill(run.id, text, reply)
-        return run
-    else:
-        run = await _continue_loop(db, run, messages, emit)
+    run = await _route_and_run(db, run, text, messages, emit)
 
     if run.status == "filed":
         session.messages = run.messages
@@ -451,6 +408,51 @@ async def converse(db: AsyncSession, session: ChatSession, text: str, emit=_noop
         # terminal event LAST — the SSE stream tears down the moment it sees it
         await emit({"type": "filed", "run_id": run.id, "summary": run.summary})
     return run
+
+
+async def _route_and_run(db: AsyncSession, run: Run, text: str, messages: list[dict], emit) -> Run:
+    """Shared brain for BOTH /intents and /chat: semantic router + grounding
+    harness. offtopic → deterministic refusal; meta → grounded knowledge answer
+    (no tools); action → the tool loop. Sets run status/summary/messages and
+    returns; the CALLER emits the terminal 'filed' event after its bookkeeping."""
+    route = await knowledge.route(text)
+    await _audit(db, run.id, "routed", {"route": route})
+
+    async def _safe_refusal() -> Run:
+        run.summary, run.status = SAFE_UNKNOWN, "filed"
+        run.messages = messages + [{"role": "assistant", "content": SAFE_UNKNOWN}]
+        await db.commit()
+        await _audit(db, run.id, "verdict", {"summary": SAFE_UNKNOWN, "steps": 0, "grounded": False})
+        return run
+
+    if route == "offtopic":
+        return await _safe_refusal()
+
+    if route == "meta":
+        chunks, grounded = await knowledge.grounded_context(db, text)
+        if not grounded:
+            return await _safe_refusal()
+        await emit({"type": "thinking"})
+        grounded_msg = messages + [
+            {
+                "role": "system",
+                "content": "Answer ONLY from these documented facts about the system:\n"
+                + "\n".join(f"- {c}" for c in chunks)
+                + "\nFormat your answer in clean Markdown: short paragraphs, **bold** key terms, "
+                "lists where useful. If the facts don't fully cover it, say what you know and that "
+                "the rest is not documented. Never invent features, buttons, or behavior.",
+            }
+        ]
+        reply = await _stream_reply(grounded_msg, emit, temperature=0.2, max_tokens=500)
+        run.summary, run.status, run.messages = reply, "filed", messages + [
+            {"role": "assistant", "content": reply}
+        ]
+        await db.commit()
+        await _audit(db, run.id, "verdict", {"summary": reply, "steps": 0, "grounded": True})
+        return run
+
+    # action → tool loop (may return held for approval)
+    return await _continue_loop(db, run, messages, emit)
 
 
 async def resolve_approval(db: AsyncSession, run: Run, approved: bool, operator: str = "operator", emit=_noop) -> Run:

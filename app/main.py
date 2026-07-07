@@ -119,7 +119,8 @@ class ChatTurn(BaseModel):
 
 @app.get("/health")
 async def health():
-    return {"engine": "ok", "llm": await llm.available()}
+    from .config import settings as _s
+    return {"engine": "ok", "llm": await llm.available(), "model": _s.llm_model}
 
 
 def _auth_payload(user: User) -> dict:
