@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import auth, knowledge, llm, vault
 from .db import AuditEvent, ChatSession, Memory, Run, SessionLocal, System, Tool, User, init_db
-from .ingestion import evaluate_capabilities, ingest_spec
+from .ingestion import evaluate_capabilities, infer_from_doc, ingest_spec
 from .runtime import converse, resolve_approval, run_intent
 
 
@@ -97,8 +97,9 @@ class BusinessContext(BaseModel):
 
 class CoupleSystem(BaseModel):
     name: str
-    spec_url: str
     base_url: str
+    spec_url: str | None = None  # documented API: OpenAPI spec URL
+    doc: str | None = None       # undocumented API: pasted human-written docs
     auth: AuthConfig | None = None
     context: BusinessContext | None = None
 
@@ -164,10 +165,21 @@ async def me(user: User = Depends(auth.current_user)):
 
 @app.post("/systems", status_code=201)
 async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
-    try:
-        spec, tool_defs = await ingest_spec(body.spec_url)
-    except Exception as exc:
-        raise HTTPException(422, f"Could not ingest spec: {exc}") from exc
+    if body.spec_url:
+        try:
+            spec, tool_defs = await ingest_spec(body.spec_url)
+        except Exception as exc:
+            raise HTTPException(422, f"Could not ingest spec: {exc}") from exc
+    elif body.doc:
+        spec, tool_defs = await infer_from_doc(body.doc)
+        if not tool_defs:
+            raise HTTPException(
+                422,
+                "Could not infer any operations from the document. Provide clearer docs "
+                "listing endpoints/methods, or connect an OpenAPI spec URL.",
+            )
+    else:
+        raise HTTPException(422, "Provide either spec_url (documented) or doc (undocumented).")
 
     ctx = body.context.model_dump(exclude_none=True) if body.context else {}
     capabilities = await evaluate_capabilities(spec, tool_defs, ctx)
@@ -186,7 +198,7 @@ async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db), 
     system = System(
         name=body.name,
         base_url=body.base_url,
-        spec_url=body.spec_url,
+        spec_url=body.spec_url or "",  # doc-based systems have no spec URL
         capabilities=capabilities,
         auth_type=auth_type,
         auth_enc=auth_enc,
@@ -230,8 +242,10 @@ async def list_systems(db: AsyncSession = Depends(get_db), user: User = Depends(
 
         started = _t.monotonic()
         try:
+            # doc-ingested systems have no spec URL — ping the API root instead
+            probe_url = sys.spec_url or sys.base_url
             async with httpx.AsyncClient(timeout=3) as client:
-                resp = await client.get(sys.spec_url)
+                resp = await client.get(probe_url)
             ok = resp.status_code < 500
             latency = int((_t.monotonic() - started) * 1000)
         except httpx.HTTPError:

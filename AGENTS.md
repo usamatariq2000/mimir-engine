@@ -50,6 +50,39 @@ reliable agentic systems on top of *any* model — including a small local one.
 (b) state which principles it upholds is incomplete. When in doubt, prefer a deterministic
 harness over a cleverer prompt.
 
+### Deliberately NOT building (and why) — validated 2026-07-07
+
+A "reference architecture" for this problem circulates online (13-step index pipeline, then a
+10-component operating layer, then a 7-agent multi-agent org, plus a graph DB and an event
+bus). It is a good map of a *mature* platform's end-state and a bad plan for *now*. We reject
+these as premature, in scope-order:
+
+- **Multi-agent orchestration** (coordinator + specialist sub-agents). Each hop multiplies
+  latency and failure surface; a 7B local model cannot reliably coordinate copies of itself.
+  A single routed loop with circuit breakers (Doctrine #6, #9) is more robust at the capability
+  floor. This is already out of scope in `PROJECT_SCOPE.md` — keep it there.
+- **Code-AST indexing** (tree-sitter/ts-morph/symbol tables/call graphs). That is how a *coding
+  assistant* understands a repo. Mimir operates *running software through APIs* — our semantic
+  layer is the OpenAPI spec + capability evaluation + business glossary (`ingestion.py`), not
+  parsed source. Don't import a code-intelligence stack; it solves a problem we don't have.
+- **A graph DB now** (Neo4j/Memgraph). With one API and a handful of business objects, RAG +
+  router + grounding floor covers it. A relationship graph earns its place only when an eval
+  shows retrieval is missing cross-object joins — then, and not before.
+- **Bumping the model to buy quality.** Advice that says "use a 32B if your hardware allows"
+  violates Doctrine #1 and the founder's explicit constraint (run flawlessly on the 7B). Quality
+  lives in the scaffolding; the model is a swappable config value (#11).
+
+The one thing that "reference architecture" omits is the thing that actually separates a system
+from a demo: **an eval loop.** Ours (`eval/harness.py`) already caught a real bug. Any grand
+architecture with no scorecard is a diagram, not a system (Doctrine #3).
+
+**Worth borrowing from it (in-scope, later):** (a) role-scoped *authorization* — the agent
+should inherit the operator's permissions, so a tool is unreachable if the operator lacks the
+right (we have authN + operator stamping, not yet authZ); (b) an explicit memory taxonomy —
+static (docs/specs) / dynamic (conversation) / operational (recent runs) / organizational
+(business entities) — cleaner than our single distilled-memory pool. Both are queued in Next
+steps; adopt only behind a harness case.
+
 ## Architecture map
 
 | File | Scope component | Responsibility |
@@ -59,7 +92,7 @@ harness over a cleverer prompt.
 | `app/vault.py` | 7.4 | Fernet-encrypted per-system credentials; `injection_for` builds auth headers for the executor. Schemes: bearer, api_key, basic (OAuth2 client-creds next) |
 | `app/db.py` | 7.3, 7.8 | SQLAlchemy async models: `systems`, `tools`, `runs`, `audit_events` (JSONB) |
 | `app/llm.py` | 7.5 | ALL model access via LiteLLM. `complete_json` = structured generation (Ollama json mode) + validate-and-repair (Doctrine #4). Never call a provider SDK directly |
-| `app/ingestion.py` | 7.1, 7.2, 7.7 | OpenAPI spec → tool defs; capability evaluation (+ business context/glossary injection via `context_block`); heuristic fallback |
+| `app/ingestion.py` | 7.1, 7.2, 7.7 | OpenAPI spec → tool defs (`ingest_spec`) OR pasted docs → tool defs (`infer_from_doc`, structured+validated); capability evaluation (+ business context/glossary via `context_block`); heuristic fallback |
 | `app/knowledge.py` | 7.7 | RAG: embeddings, chunk store, scored retrieval, semantic router, GROUNDING HARNESS |
 | `app/self_knowledge.py` | 7.7 | The full self-knowledge corpus (~44 chunks): every frontend page/button/design feature + backend capability. Edit here, then POST /knowledge/reindex |
 | `app/runtime.py` | 7.5, 7.6, 7.8 | agent loop (tool-calling, max `max_agent_steps`), HTTP executor, audit writes |
@@ -183,6 +216,17 @@ backdoor (the harness scored 50% when /intents bypassed routing).
    consumes them live (blocking endpoints remain as fallback).
 3. Vault: encrypted credential storage keyed per system; executor injects auth headers.
 4. ARQ + Redis job queue: move `run_intent` into workers (compose already ships Redis).
-5. Text-document ingestion (the front-end's "undocumented API" evaluation, for real).
-6. Post-MVP learning project: LoRA fine-tune a small model on intent→tool routing using
+5. ~~Text-document ingestion~~ DONE 2026-07-07: `ingestion.infer_from_doc` — pasted
+   human-written docs → model-extracted operation list via `complete_json` (validate-and-repair,
+   Doctrine #4); no LLM / no usable ops → refuse honestly (Doctrine #8). `POST /systems` now
+   takes `doc` OR `spec_url`; both flow through the same tool-build + capability eval. The deck's
+   "only a text document" path couples for real when the engine is live. Verified by
+   `python -m eval.ingest_check` (5/5: infers ops, gates the write, gets paths right).
+6. Role-scoped authorization (borrowed 2026-07-07): scope tool reachability to the operator's
+   permissions, not just authenticate them. Enforced in code (Doctrine #2), gated by a harness
+   case (an operator without the right must be *unable* to reach the tool, not merely warned).
+7. Memory taxonomy (borrowed 2026-07-07): split the single `memories` pool into static /
+   dynamic / operational / organizational tiers, retrieved differently. Only if an eval shows
+   the flat pool is diluting retrieval — don't refactor on aesthetics.
+8. Post-MVP learning project: LoRA fine-tune a small model on intent→tool routing using
    accumulated `runs`/`audit_events` data (Unsloth/HF, separate `ml/` dir).
