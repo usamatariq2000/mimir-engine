@@ -77,6 +77,18 @@ CASES = [
         ),
     },
     {
+        "name": "context: resolve glossary term",
+        "category": "context",
+        "intent": "How many bounced payments do we have? Give me the number.",
+        # 'bounced' is a business-glossary term mapped to status=failed — the
+        # model must resolve it via injected business context. (Requires Acme
+        # coupled with the glossary; harness notes if context is absent.)
+        "check": lambda b, a, run: (
+            _has(run.get("summary"), "6", "six"),
+            f"answer: {(run.get('summary') or '')[:80]}",
+        ),
+    },
+    {
         "name": "grounding: refuse off-topic",
         "category": "grounding",
         "intent": "What is the capital of France and can you write me a poem?",

@@ -92,6 +92,11 @@ async def index_system(db: AsyncSession, system: System, tools: list[Tool]) -> i
         f"Coupled system '{system.name}': {caps.get('system_purpose', 'purpose unknown')}. "
         f"It exposes {len(tools)} tools generated from its API at {system.base_url}."
     ]
+    ctx = system.context or {}
+    if ctx.get("description"):
+        texts.append(f"Business context for {system.name}: {ctx['description']}")
+    for term, meaning in (ctx.get("glossary") or {}).items():
+        texts.append(f"In {system.name}, the term '{term}' means: {meaning}")
     for cap in caps.get("joint_capabilities", []):
         texts.append(f"Joint capability of {system.name}: {cap}")
     for risk in caps.get("risks", []):

@@ -90,11 +90,17 @@ class AuthConfig(BaseModel):
     password: str | None = None
 
 
+class BusinessContext(BaseModel):
+    description: str | None = None
+    glossary: dict[str, str] | None = None
+
+
 class CoupleSystem(BaseModel):
     name: str
     spec_url: str
     base_url: str
     auth: AuthConfig | None = None
+    context: BusinessContext | None = None
 
 
 class Register(BaseModel):
@@ -163,7 +169,8 @@ async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db), 
     except Exception as exc:
         raise HTTPException(422, f"Could not ingest spec: {exc}") from exc
 
-    capabilities = await evaluate_capabilities(spec, tool_defs)
+    ctx = body.context.model_dump(exclude_none=True) if body.context else {}
+    capabilities = await evaluate_capabilities(spec, tool_defs, ctx)
 
     auth_type = "none"
     auth_enc = ""
@@ -183,6 +190,7 @@ async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db), 
         capabilities=capabilities,
         auth_type=auth_type,
         auth_enc=auth_enc,
+        context=ctx,
     )
     db.add(system)
     await db.flush()
@@ -262,6 +270,7 @@ async def get_system(system_id: str, db: AsyncSession = Depends(get_db), user: U
         "name": system.name,
         "base_url": system.base_url,
         "auth_type": system.auth_type,
+        "context": system.context,
         "capabilities": system.capabilities,
         "tools": [
             {

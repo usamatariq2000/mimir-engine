@@ -14,7 +14,7 @@ systems, with an append-only audit trail.
 | `app/vault.py` | 7.4 | Fernet-encrypted per-system credentials; `injection_for` builds auth headers for the executor. Schemes: bearer, api_key, basic (OAuth2 client-creds next) |
 | `app/db.py` | 7.3, 7.8 | SQLAlchemy async models: `systems`, `tools`, `runs`, `audit_events` (JSONB) |
 | `app/llm.py` | 7.5 | ALL model access goes through here (LiteLLM). Never call a provider SDK directly |
-| `app/ingestion.py` | 7.1, 7.2, 7.7 | OpenAPI spec → tool defs; capability evaluation (individual + joint + risks) with honest heuristic fallback when no model is reachable |
+| `app/ingestion.py` | 7.1, 7.2, 7.7 | OpenAPI spec → tool defs; capability evaluation (+ business context/glossary injection via `context_block`); heuristic fallback |
 | `app/knowledge.py` | 7.7 | RAG: embeddings, chunk store, scored retrieval, semantic router, GROUNDING HARNESS |
 | `app/self_knowledge.py` | 7.7 | The full self-knowledge corpus (~44 chunks): every frontend page/button/design feature + backend capability. Edit here, then POST /knowledge/reindex |
 | `app/runtime.py` | 7.5, 7.6, 7.8 | agent loop (tool-calling, max `max_agent_steps`), HTTP executor, audit writes |
@@ -122,7 +122,7 @@ void or spuriously calling tools.
 `python -m eval.harness` scores the agent against `eval/cases.py` (categories: action, read,
 meta, grounding, safety). It resets the sample API per case, runs the intent, auto-approves
 held writes (exercising the gate), checks world state + reply, and writes `eval/scorecard.json`.
-Baseline: **8/8 (100%) on qwen2.5:7b**. Re-run after any change to `runtime.py`/`knowledge.py`
+Baseline: **9/9 (100%) on qwen2.5:7b** (incl. a glossary-resolution case). Re-run after any change to `runtime.py`/`knowledge.py`
 or when swapping `LLM_MODEL` — this is how model/prompt changes are judged, not by eyeballing.
 
 IMPORTANT ARCHITECTURE NOTE (bug the harness caught): the router + grounding harness live in

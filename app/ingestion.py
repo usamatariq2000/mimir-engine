@@ -81,7 +81,7 @@ async def ingest_spec(spec_url: str) -> tuple[dict, list[dict]]:
 
 EVAL_PROMPT = """You are evaluating an API that has just been connected to an AI execution layer.
 
-API title: {title}
+{context}API title: {title}
 Endpoints:
 {endpoints}
 
@@ -94,14 +94,31 @@ Respond with JSON only, exactly this shape:
 }}"""
 
 
-async def evaluate_capabilities(spec: dict, tools: list[dict]) -> dict:
+def context_block(context: dict | None) -> str:
+    """Render business description + glossary for prompt injection. This is the
+    grounding that turns 'get_user_details' from generic into domain-specific."""
+    if not context:
+        return ""
+    parts = []
+    if context.get("description"):
+        parts.append(f"Business context: {context['description']}")
+    gloss = context.get("glossary") or {}
+    if gloss:
+        terms = "; ".join(f"'{k}' means {v}" for k, v in gloss.items())
+        parts.append(f"Business glossary: {terms}")
+    return ("\n".join(parts) + "\n\n") if parts else ""
+
+
+async def evaluate_capabilities(spec: dict, tools: list[dict], context: dict | None = None) -> dict:
     """The evaluation the deck shows: individual + joint capability analysis."""
     endpoints = "\n".join(
         f"- {t['name']} [{t['method']} {t['path']}]: {t['description'] or 'no summary'}"
         for t in tools
     )
     prompt = EVAL_PROMPT.format(
-        title=spec.get("info", {}).get("title", "unknown"), endpoints=endpoints
+        context=context_block(context),
+        title=spec.get("info", {}).get("title", "unknown"),
+        endpoints=endpoints,
     )
 
     if await llm.available():

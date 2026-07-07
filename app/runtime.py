@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import llm
 from .config import settings
-from . import knowledge, vault
+from . import ingestion, knowledge, vault
 from .db import AuditEvent, ChatSession, Memory, Run, System, Tool
 
 Emit = "callable[[dict], typing.Awaitable[None]] | None"
@@ -451,8 +451,19 @@ async def _route_and_run(db: AsyncSession, run: Run, text: str, messages: list[d
         await _audit(db, run.id, "verdict", {"summary": reply, "steps": 0, "grounded": True})
         return run
 
-    # action → tool loop (may return held for approval)
+    # action → inject business context (description + glossary) of coupled
+    # systems so the model resolves domain jargon, then run the tool loop.
+    ctx = await _business_context(db)
+    if ctx:
+        messages = messages[:-1] + [{"role": "system", "content": ctx}] + messages[-1:]
     return await _continue_loop(db, run, messages, emit)
+
+
+async def _business_context(db: AsyncSession) -> str:
+    systems = (await db.execute(select(System))).scalars().all()
+    blocks = [ingestion.context_block(sysm.context).strip() for sysm in systems if sysm.context]
+    blocks = [b for b in blocks if b]
+    return ("Business grounding for the connected systems:\n" + "\n".join(blocks)) if blocks else ""
 
 
 async def resolve_approval(db: AsyncSession, run: Run, approved: bool, operator: str = "operator", emit=_noop) -> Run:
