@@ -208,6 +208,22 @@ IMPORTANT ARCHITECTURE NOTE (bug the harness caught): the router + grounding har
 new "run a message" path that skips `_route_and_run` — that reintroduces the hallucination
 backdoor (the harness scored 50% when /intents bypassed routing).
 
+## Commissioning — verify-before-commit onboarding (added 2026-07-07)
+
+Vague docs (relative paths, no host) used to couple a silent, possibly-wrong system. Now onboarding
+is a three-step interview where the operator's confirmation, not just the model's confidence, is the
+accuracy gate (Doctrine #7, #12):
+- `POST /systems/draft` — infer interpretation + `ingestion.compute_gaps()` (CODE decides what's
+  uncertain: missing/placeholder base URL, unparsed ops, each destructive write, heuristic-only
+  purpose). Returns a disposable draft; **nothing is persisted.**
+- `POST /systems/clarify` — one interview turn: `ingestion.clarify()` has the model return a
+  `{reply, patch, resolved}` object (`complete_json`, validated); `_apply_patch()` applies it
+  DETERMINISTICALLY (model proposes, code writes — #2) and gaps are recomputed.
+- `POST /systems/commit` — the gate: persist ONLY the operator-confirmed interpretation via the
+  shared `_persist_system()`; base URL required (won't commit an unexecutable system).
+Never let the commit path re-infer — it would discard the operator's corrections. Verified by
+`python -m eval.commission_check` (9/9). The deck renders this as the "commissioning terminal".
+
 ## Next steps (Phase order)
 
 1. ~~Approval enforcement~~ DONE 2026-07-06 (deck shows the held card with Approve/Deny).
