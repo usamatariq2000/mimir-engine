@@ -66,6 +66,7 @@ seed()
 @app.post("/reset", include_in_schema=False)
 def reset():
     seed()
+    _ISSUED.clear()  # invalidate previously-minted tokens (exercises broker re-login)
     return {"reset": True, "failed_payments": sum(1 for p in PAYMENTS.values() if p["status"] == "failed")}
 
 
@@ -79,9 +80,31 @@ class Reply(BaseModel):
 
 
 # A deliberately protected endpoint to prove the vault injects credentials.
+# Accepts the static demo token OR any token minted by the login endpoint below —
+# so the Credential Broker (creds → login → token) can be exercised end to end.
+_ISSUED: set[str] = set()
+_SERVICE_ACCOUNTS = {"ai-operator": "op-secret"}  # a customer's dedicated "AI operator" user
+
+
+class LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/auth/login", summary="Log in with a service account, receive an access token")
+def login(body: LoginBody):
+    if _SERVICE_ACCOUNTS.get(body.username) != body.password:
+        raise HTTPException(401, "invalid credentials")
+    token = f"tok-{uuid.uuid4().hex[:16]}"
+    _ISSUED.add(token)
+    return {"access_token": token, "token_type": "bearer", "expires_in": 3600}
+
+
 @app.get("/secure/status", summary="Protected status check — requires a bearer token")
 def secure_status(authorization: str | None = Header(None)):
-    if authorization != "Bearer acme-secret-token":
+    prefix = "Bearer "
+    token = authorization[len(prefix):] if authorization and authorization.startswith(prefix) else None
+    if token != "acme-secret-token" and token not in _ISSUED:
         raise HTTPException(401, "missing or invalid bearer token")
     return {"secure": True, "message": "authenticated access granted", "tier": "premium"}
 

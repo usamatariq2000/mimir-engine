@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import llm
 from .config import settings
-from . import ingestion, knowledge, vault
+from . import broker, ingestion, knowledge, vault
 from .db import AuditEvent, ChatSession, Memory, Run, System, Tool
 
 Emit = "callable[[dict], typing.Awaitable[None]] | None"
@@ -112,37 +112,49 @@ async def _execute(db: AsyncSession, run_id: str, tool: Tool, system: System, ar
             args.pop(key)
 
     url = system.base_url.rstrip("/") + path
-    started = time.monotonic()
-    # Inject credentials from the vault HERE — the single place secrets live at
-    # call time. Never audited, never returned, never in a prompt.
-    auth_headers, basic = ({}, None)
-    if system.auth_type and system.auth_type != "none" and system.auth_enc:
-        auth_headers, basic = vault.injection_for(system.auth_type, vault.decrypt_credential(system.auth_enc))
     await _audit(db, run_id, "call", {"tool": tool.name, "url": url, "args": args})
 
-    try:
-        async with httpx.AsyncClient(timeout=settings.tool_timeout_s) as client:
-            if tool.method == "GET":
-                resp = await client.get(url, params=args, headers=auth_headers, auth=basic)
-            else:
-                resp = await client.request(tool.method, url, json=args, headers=auth_headers, auth=basic)
-        elapsed_ms = int((time.monotonic() - started) * 1000)
+    # Inject credentials HERE — the single place secrets live at call time. For a
+    # 'login' system the broker mints/refreshes a token from the stored service-account
+    # creds; for static schemes the vault translates the credential directly.
+    async def _inject() -> tuple[dict, tuple | None]:
+        if system.auth_type == "login":
+            token = await broker.token_for(system)
+            return ({"Authorization": f"Bearer {token}"} if token else {}), None
+        if system.auth_type and system.auth_type != "none" and system.auth_enc:
+            return vault.injection_for(system.auth_type, vault.decrypt_credential(system.auth_enc))
+        return {}, None
+
+    async def _send(auth_headers: dict, basic: tuple | None) -> dict:
+        started = time.monotonic()
         try:
-            body = resp.json()
-        except json.JSONDecodeError:
-            body = {"raw": resp.text[:2000]}
-        result = {"status": resp.status_code, "ms": elapsed_ms, "body": body}
-        # Auth failures get a clear, actionable signal instead of a bare 401/403 that the
-        # model would report as a generic error. This is also the hook the credential
-        # broker will later use to auto-refresh; for now it tells the operator to reconnect.
-        if resp.status_code in (401, 403):
-            result["auth_error"] = True
-            result["hint"] = (
-                f"Authentication failed ({resp.status_code}) for system '{system.name}'. Its stored "
-                "credential is missing, invalid, or expired — reconnect it (rotate the credential) and retry."
-            )
-    except httpx.HTTPError as exc:
-        result = {"status": 0, "ms": int((time.monotonic() - started) * 1000), "error": str(exc)}
+            async with httpx.AsyncClient(timeout=settings.tool_timeout_s) as client:
+                if tool.method == "GET":
+                    resp = await client.get(url, params=args, headers=auth_headers, auth=basic)
+                else:
+                    resp = await client.request(tool.method, url, json=args, headers=auth_headers, auth=basic)
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            try:
+                body = resp.json()
+            except json.JSONDecodeError:
+                body = {"raw": resp.text[:2000]}
+            return {"status": resp.status_code, "ms": elapsed_ms, "body": body}
+        except httpx.HTTPError as exc:
+            return {"status": 0, "ms": int((time.monotonic() - started) * 1000), "error": str(exc)}
+
+    result = await _send(*(await _inject()))
+    # login systems get one transparent retry: a 401/403 usually means the cached
+    # token expired — drop it, re-login, and try once more before giving up.
+    if result.get("status") in (401, 403) and system.auth_type == "login":
+        broker.invalidate(system.id)
+        result = await _send(*(await _inject()))
+    # Auth failures still get a clear, actionable signal instead of a bare 401/403.
+    if result.get("status") in (401, 403):
+        result["auth_error"] = True
+        result["hint"] = (
+            f"Authentication failed ({result['status']}) for system '{system.name}'. Its stored "
+            "credential is missing, invalid, or expired — reconnect it (rotate the credential) and retry."
+        )
 
     await _audit(db, run_id, "response", {"tool": tool.name, **{k: result[k] for k in ("status", "ms")}})
     return result

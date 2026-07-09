@@ -83,12 +83,15 @@ async def get_db():
 
 
 class AuthConfig(BaseModel):
-    type: str = "none"  # none | bearer | api_key | basic
+    type: str = "none"  # none | bearer | api_key | basic | login
     token: str | None = None
     header: str | None = None
     value: str | None = None
     username: str | None = None
     password: str | None = None
+    # login scheme: service-account creds (username/password above) + a recipe that
+    # says how to exchange them for a token (see app/broker.py for the shape).
+    recipe: dict | None = None
 
 
 class BusinessContext(BaseModel):
@@ -192,8 +195,12 @@ async def me(user: User = Depends(auth.current_user)):
 
 def _encode_auth(cfg: "AuthConfig | None") -> tuple[str, str]:
     """(auth_type, encrypted blob) from an auth config — '' blob if none."""
+    if cfg and cfg.type == "login" and cfg.recipe:
+        # store the service-account creds + login recipe together, encrypted
+        blob = {"username": cfg.username, "password": cfg.password, "recipe": cfg.recipe}
+        return "login", vault.encrypt_credential(blob)
     if cfg and cfg.type in vault.SCHEMES and cfg.type != "none":
-        cred = {k: v for k, v in cfg.model_dump().items() if k != "type" and v is not None}
+        cred = {k: v for k, v in cfg.model_dump().items() if k not in ("type", "recipe") and v is not None}
         return cfg.type, vault.encrypt_credential(cred)
     return "none", ""
 
