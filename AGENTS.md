@@ -244,6 +244,19 @@ Verified by `python -m eval.reauth_check` (4/4); intent harness still 9/9. This 
 the Credential Broker (service-account login-recipe: AI discovers the login endpoint during
 commissioning, human confirms, code executes/refreshes deterministically).
 
+## Credential Broker — service-account login scheme (added 2026-07-09)
+
+For APIs that mint tokens from a login (most REST/mobile backends), `auth_type=login` stores the
+service-account creds + a deterministic **login recipe** (encrypted together in `auth_enc`).
+`app/broker.py` `token_for(system)` calls the login API, caches the token by expiry, and re-logins
+on 401; the executor injects it and retries once. `ingestion.discover_login` (via
+`POST /systems/discover-login`) is the onboarding step: AI proposes the login endpoint + token field,
+a REAL test-login proves it, recipe frozen. AI DISCOVERS, code EXECUTES — never the model per request
+(#2). Token/creds never returned (masked preview only). Verified: `python -m eval.broker_check` (6/6),
+intent harness 9/9. Extends the `auth_error` hook (transparent refresh). Sample API gained
+`POST /auth/login` (service account ai-operator/op-secret) for the test. Remaining: cookie inject,
+refresh-token endpoints, OAuth2 client-creds variant, discovery inside the commissioning interview.
+
 ## Next steps (Phase order)
 
 1. ~~Approval enforcement~~ DONE 2026-07-06 (deck shows the held card with Approve/Deny).
