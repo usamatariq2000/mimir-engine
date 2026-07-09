@@ -4,6 +4,9 @@ The whole engine talks to models through these two functions. Which model —
 local Ollama today, Claude/GPT later — is purely an env decision.
 """
 
+import asyncio
+import time
+
 import litellm
 
 from .config import settings
@@ -19,8 +22,25 @@ def _kwargs() -> dict:
     return kw
 
 
+# Cached liveness so /health is instant. The probe itself is a real model call that
+# can take up to 90s on a cold load — we must never make a caller (esp. /health) wait
+# on that, or the UI sits in "demo mode" for the whole cold-start window.
+_avail_ok = True            # optimistic until the first probe resolves
+_avail_ts = 0.0
+_AVAIL_TTL = 30.0
+_probing = False
+
+
+def available_cached() -> bool:
+    """Last-known liveness, returned instantly (no model call)."""
+    return _avail_ok
+
+
 async def available() -> bool:
-    """Cheap liveness probe so callers can fall back gracefully."""
+    """Liveness probe with a 30s cache. Fresh → instant; stale → one real probe."""
+    global _avail_ok, _avail_ts
+    if _avail_ts and (time.monotonic() - _avail_ts) < _AVAIL_TTL:
+        return _avail_ok
     try:
         await litellm.acompletion(
             messages=[{"role": "user", "content": "ping"}],
@@ -28,9 +48,23 @@ async def available() -> bool:
             timeout=90,  # cold model load can exceed 30s
             **_kwargs(),
         )
-        return True
+        _avail_ok = True
     except Exception:
-        return False
+        _avail_ok = False
+    _avail_ts = time.monotonic()
+    return _avail_ok
+
+
+async def refresh_availability() -> None:
+    """Background, non-blocking refresh of the cached liveness (deduped)."""
+    global _probing
+    if _probing:
+        return
+    _probing = True
+    try:
+        await available()
+    finally:
+        _probing = False
 
 
 async def complete(messages: list[dict], **extra) -> str:

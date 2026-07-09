@@ -164,8 +164,14 @@ class ChatTurn(BaseModel):
 
 @app.get("/health")
 async def health():
+    # MUST stay instant — the deck polls this to decide "engine live" vs "demo mode".
+    # Never await the model probe here (cold load can take up to 90s and would strand
+    # the UI in demo mode); return the cached liveness and refresh it in the background.
+    import asyncio
+
     from .config import settings as _s
-    return {"engine": "ok", "llm": await llm.available(), "model": _s.llm_model}
+    asyncio.create_task(llm.refresh_availability())
+    return {"engine": "ok", "llm": llm.available_cached(), "model": _s.llm_model}
 
 
 def _auth_payload(user: User) -> dict:
