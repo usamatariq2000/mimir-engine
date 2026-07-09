@@ -35,10 +35,10 @@ def _has(text, words):
     return any(w in t for w in words)
 
 
-async def _couple(client, H, name, password):
+async def _couple(client, H, name, password, recipe):
     r = await client.post(f"{ENGINE}/systems", headers=H, json={
         "name": name, "spec_url": f"{SAMPLE}/openapi.json", "base_url": SAMPLE,
-        "auth": {"type": "login", "username": "ai-operator", "password": password, "recipe": RECIPE},
+        "auth": {"type": "login", "username": "ai-operator", "password": password, "recipe": recipe},
     })
     return r
 
@@ -60,8 +60,16 @@ async def main() -> int:
                json={"email": TEST_USER["email"], "password": TEST_USER["password"]})).json()["token"]
         H = {"authorization": f"Bearer {tok}"}
 
+        # 0. AI discovers + PROVES the login recipe (real test-login), then we use it
+        disc = (await client.post(f"{ENGINE}/systems/discover-login", headers=H, json={
+            "base_url": SAMPLE, "login_path": "/auth/login",
+            "username": "ai-operator", "password": "op-secret"})).json()
+        checks.append((disc.get("ok") and disc.get("recipe", {}).get("token_path") == "access_token",
+                       f"discovery proved a login recipe (token_path={disc.get('recipe', {}).get('token_path')})"))
+        recipe = disc["recipe"] if disc.get("ok") else RECIPE
+
         # only one system exposes get_secure_status at a time (avoid tool-name ambiguity)
-        good = await _couple(client, H, "Acme (login)", "op-secret")
+        good = await _couple(client, H, "Acme (login)", "op-secret", recipe)
         checks.append((good.status_code == 201, f"coupled login-scheme system ({good.status_code})"))
         sid = good.json().get("id") if good.status_code == 201 else None
         bsid = None
@@ -86,7 +94,7 @@ async def main() -> int:
             # swap to a bad-creds system so its get_secure_status is the only one in reach
             await client.delete(f"{ENGINE}/systems/{sid}", headers=H)
             sid = None
-            bad = await _couple(client, H, "Acme (bad login)", "WRONG-PASS")
+            bad = await _couple(client, H, "Acme (bad login)", "WRONG-PASS", recipe)
             bsid = bad.json().get("id") if bad.status_code == 201 else None
 
             # 4. wrong creds → login fails → auth_error surfaced (honest degrade)

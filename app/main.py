@@ -134,6 +134,14 @@ class RotateAuth(BaseModel):
     auth: AuthConfig | None = None  # new credential; None/omitted clears it to 'none'
 
 
+class DiscoverLogin(BaseModel):
+    base_url: str
+    username: str
+    password: str
+    doc: str | None = None          # docs to find the login endpoint in (if login_path absent)
+    login_path: str | None = None   # skip discovery of the endpoint if the operator knows it
+
+
 class Register(BaseModel):
     name: str
     email: str
@@ -335,6 +343,16 @@ async def list_systems(db: AsyncSession = Depends(get_db), user: User = Depends(
         }
 
     return list(await asyncio.gather(*(ping(s) for s in systems)))
+
+
+@app.post("/systems/discover-login")
+async def discover_login(body: DiscoverLogin, user: User = Depends(auth.current_user)):
+    """Probe a login flow: AI proposes the login endpoint + token field, a REAL test
+    login proves it, and a deterministic recipe is returned for the operator to confirm.
+    Nothing is persisted; the token itself is never returned (only a masked preview)."""
+    return await ingestion.discover_login(
+        body.base_url, body.doc or "", body.username, body.password, body.login_path
+    )
 
 
 @app.patch("/systems/{system_id}/auth")

@@ -389,6 +389,95 @@ async def clarify(interp: dict, message: str, history: list[dict]) -> dict:
     return {"reply": data["reply"], "interpretation": interp, "gaps": kept}
 
 
+# ── Login-recipe discovery (Credential Broker onboarding) ────────────────────────
+# The operator gives a dedicated service-account credential; the AI proposes HOW to
+# exchange it for a token (which endpoint, what the response token field is called),
+# we TEST it against the real API, and only a proven recipe is returned. AI discovers,
+# a real login proves it, code executes it forever after (Doctrine #2, #7).
+
+_LOGIN_REQ_PROMPT = """From this API's documentation, identify the LOGIN endpoint that exchanges a
+username/password for an access token (often /auth/login, /login, /token, /sessions).
+
+Documentation:
+\"\"\"
+{doc}
+\"\"\"
+
+Respond with JSON only:
+{{"login_path": "/auth/login", "username_field": "username", "password_field": "password"}}
+Use the exact field names the docs show for the credentials in the login request body. If the docs
+don't describe a login endpoint, set login_path to "".
+"""
+
+_TOKEN_FIELD_PROMPT = """A login request returned this JSON response:
+{response}
+
+Identify which field holds the access token the client should send on future requests, and which (if
+any) holds the token lifetime in seconds. Respond with JSON only:
+{{"token_path": "access_token", "expiry_path": "expires_in"}}
+Use dot-paths for nested fields (e.g. "data.token"). If there is no expiry field, set expiry_path to "".
+"""
+
+
+async def discover_login(base_url: str, doc: str, username: str, password: str,
+                         login_path: str | None = None) -> dict:
+    """Propose + PROVE a login recipe. Returns {ok, recipe?, reason, response_keys?}.
+    The token is never returned — only a masked preview and the recipe shape."""
+    if not await llm.available():
+        return {"ok": False, "reason": "no model available to analyse the login flow"}
+
+    # 1. AI proposes the login request shape from the docs (unless the operator gave a path)
+    req = {"login_path": login_path or "", "username_field": "username", "password_field": "password"}
+    if not login_path:
+        proposed = await llm.complete_json(
+            [{"role": "user", "content": _LOGIN_REQ_PROMPT.format(doc=(doc or "")[:5000])}],
+            validate=lambda o: (isinstance(o, dict) and isinstance(o.get("login_path"), str),
+                                "need a JSON object with a string login_path"),
+            temperature=0.1, max_tokens=200,
+        )
+        if not proposed or not proposed.get("login_path", "").startswith("/"):
+            return {"ok": False, "reason": "couldn't find a login endpoint in the docs — tell me the login path"}
+        req.update({k: proposed.get(k) or req[k] for k in req})
+
+    # 2. TEST the login for real (verify-before-commit)
+    url = base_url.rstrip("/") + req["login_path"]
+    body = {req["username_field"]: username, req["password_field"]: password}
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.post(url, json=body)
+    except httpx.HTTPError as exc:
+        return {"ok": False, "reason": f"login request failed: {exc}", "login_path": req["login_path"]}
+    if resp.status_code >= 400:
+        return {"ok": False, "reason": f"login returned {resp.status_code} — check the credentials / path",
+                "login_path": req["login_path"]}
+    try:
+        data = resp.json()
+    except ValueError:
+        return {"ok": False, "reason": "login response was not JSON", "login_path": req["login_path"]}
+
+    # 3. AI locates the token field IN THE REAL RESPONSE (naming isn't standardized)
+    field = await llm.complete_json(
+        [{"role": "user", "content": _TOKEN_FIELD_PROMPT.format(response=json.dumps(data)[:1500])}],
+        validate=lambda o: (isinstance(o, dict) and isinstance(o.get("token_path"), str) and bool(o["token_path"]),
+                            "need a JSON object with a non-empty token_path"),
+        temperature=0.1, max_tokens=120,
+    )
+    from . import broker  # local import avoids a cycle
+    token = broker._dig(data, field["token_path"]) if field else None
+    if not isinstance(token, str) or not token:
+        return {"ok": False, "reason": "logged in, but couldn't locate the token field — tell me which field it is",
+                "response_keys": list(data.keys()) if isinstance(data, dict) else []}
+
+    recipe = {
+        "login_path": req["login_path"], "method": "POST",
+        "username_field": req["username_field"], "password_field": req["password_field"],
+        "token_path": field["token_path"],
+        "expiry_path": field.get("expiry_path") or "", "expiry_default_s": 3600,
+    }
+    return {"ok": True, "recipe": recipe, "token_preview": token[:4] + "…" + token[-2:],
+            "response_keys": list(data.keys()) if isinstance(data, dict) else []}
+
+
 EVAL_PROMPT = """You are evaluating an API that has just been connected to an AI execution layer.
 
 {context}API title: {title}
