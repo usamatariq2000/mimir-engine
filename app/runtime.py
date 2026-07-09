@@ -132,6 +132,15 @@ async def _execute(db: AsyncSession, run_id: str, tool: Tool, system: System, ar
         except json.JSONDecodeError:
             body = {"raw": resp.text[:2000]}
         result = {"status": resp.status_code, "ms": elapsed_ms, "body": body}
+        # Auth failures get a clear, actionable signal instead of a bare 401/403 that the
+        # model would report as a generic error. This is also the hook the credential
+        # broker will later use to auto-refresh; for now it tells the operator to reconnect.
+        if resp.status_code in (401, 403):
+            result["auth_error"] = True
+            result["hint"] = (
+                f"Authentication failed ({resp.status_code}) for system '{system.name}'. Its stored "
+                "credential is missing, invalid, or expired — reconnect it (rotate the credential) and retry."
+            )
     except httpx.HTTPError as exc:
         result = {"status": 0, "ms": int((time.monotonic() - started) * 1000), "error": str(exc)}
 

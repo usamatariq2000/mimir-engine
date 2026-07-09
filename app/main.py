@@ -127,6 +127,10 @@ class CommitSystem(BaseModel):
     auth: AuthConfig | None = None
 
 
+class RotateAuth(BaseModel):
+    auth: AuthConfig | None = None  # new credential; None/omitted clears it to 'none'
+
+
 class Register(BaseModel):
     name: str
     email: str
@@ -324,6 +328,20 @@ async def list_systems(db: AsyncSession = Depends(get_db), user: User = Depends(
         }
 
     return list(await asyncio.gather(*(ping(s) for s in systems)))
+
+
+@app.patch("/systems/{system_id}/auth")
+async def rotate_auth(system_id: str, body: "RotateAuth", db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
+    """Rotate a system's credential in place — recover from an expired/invalid token
+    WITHOUT deleting and re-coupling (which would discard its context + knowledge).
+    Re-encrypts and swaps the vault blob; the secret is never returned."""
+    system = await db.get(System, system_id)
+    if system is None:
+        raise HTTPException(404, "unknown system")
+    system.auth_type, system.auth_enc = _encode_auth(body.auth)
+    db.add(AuditEvent(kind="credential_rotated", payload={"system": system.name, "auth_type": system.auth_type}))
+    await db.commit()
+    return {"id": system.id, "name": system.name, "auth_type": system.auth_type}
 
 
 @app.delete("/systems/{system_id}", status_code=204)
