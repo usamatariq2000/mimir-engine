@@ -49,15 +49,28 @@ async def main() -> int:
 
         before = await n_systems()
 
-        # 1. DRAFT — no base_url supplied
+        # 1. DRAFT — async job: kick it off, then poll for the result
         d = await client.post(
             f"{ENGINE}/systems/draft", headers=H,
             json={"name": "Vague Svc", "doc": DOC},
         )
-        if d.status_code != 200:
+        if d.status_code != 202:
             print(f"  [FAIL] draft returned {d.status_code}: {d.text[:200]}")
             return 1
-        draft = d.json()
+        job_id = d.json()["job_id"]
+        draft = None
+        for _ in range(120):  # up to ~2 min
+            await asyncio.sleep(1)
+            j = (await client.get(f"{ENGINE}/systems/draft/{job_id}", headers=H)).json()
+            if j["status"] == "done":
+                draft = j["result"]
+                break
+            if j["status"] == "error":
+                print(f"  [FAIL] draft job errored: {j.get('detail')}")
+                return 1
+        if draft is None:
+            print("  [FAIL] draft job did not finish in time")
+            return 1
         gap_ids = {g["id"] for g in draft["gaps"]}
 
         checks.append((await n_systems() == before, "draft did NOT persist a system (still disposable)"))

@@ -272,24 +272,58 @@ async def couple_system(body: CoupleSystem, db: AsyncSession = Depends(get_db), 
     )
 
 
-@app.post("/systems/draft")
-async def draft_system(body: DraftSystem, db: AsyncSession = Depends(get_db), user: User = Depends(auth.current_user)):
-    """Commissioning step 1 — infer an interpretation and its open questions.
-    NOTHING is persisted; the returned draft is round-tripped by the client and
-    only committed after the operator confirms it (verify-before-commit)."""
-    spec, tool_defs = await _draft_from_source(body)
-    ctx = body.context.model_dump(exclude_none=True) if body.context else {}
-    capabilities = await evaluate_capabilities(spec, tool_defs, ctx)
-    gaps = ingestion.compute_gaps(body.base_url, tool_defs, capabilities, spec)
-    return {
-        "name": body.name,
-        "title": spec.get("info", {}).get("title", body.name),
-        "base_url": body.base_url or "",
-        "tools": tool_defs,
-        "capabilities": capabilities,
-        "context": ctx,
-        "gaps": gaps,
-    }
+# Drafting a big undocumented API can take minutes on a local model (the AI reads
+# and normalizes every endpoint). A single blocking request would time out somewhere
+# in the browser→proxy→engine chain, so the draft runs as a background JOB the client
+# POLLS — each poll is instant, nothing holds a connection open for minutes.
+_DRAFT_JOBS: dict[str, dict] = {}
+
+
+async def _run_draft(job_id: str, body: "DraftSystem") -> None:
+    try:
+        spec, tool_defs = await _draft_from_source(body)
+        ctx = body.context.model_dump(exclude_none=True) if body.context else {}
+        capabilities = await evaluate_capabilities(spec, tool_defs, ctx)
+        gaps = ingestion.compute_gaps(body.base_url, tool_defs, capabilities, spec)
+        _DRAFT_JOBS[job_id] = {
+            "status": "done",
+            "result": {
+                "name": body.name,
+                "title": spec.get("info", {}).get("title", body.name),
+                "base_url": body.base_url or "",
+                "tools": tool_defs,
+                "capabilities": capabilities,
+                "context": ctx,
+                "gaps": gaps,
+            },
+        }
+    except HTTPException as exc:
+        _DRAFT_JOBS[job_id] = {"status": "error", "detail": exc.detail}
+    except Exception as exc:  # noqa: BLE001 — a draft crash must not take the server down
+        _DRAFT_JOBS[job_id] = {"status": "error", "detail": f"drafting failed: {exc}"}
+
+
+@app.post("/systems/draft", status_code=202)
+async def draft_system(body: DraftSystem, user: User = Depends(auth.current_user)):
+    """Commissioning step 1 — kick off inference as a background job, return its id.
+    NOTHING is persisted; the client polls /systems/draft/{job_id} for the result."""
+    import secrets
+
+    job_id = secrets.token_hex(8)
+    _DRAFT_JOBS[job_id] = {"status": "pending"}
+    asyncio.create_task(_run_draft(job_id, body))
+    return {"job_id": job_id, "status": "pending"}
+
+
+@app.get("/systems/draft/{job_id}")
+async def draft_status(job_id: str, user: User = Depends(auth.current_user)):
+    """Poll a draft job: {status: pending} | {status: done, result} | {status: error, detail}."""
+    job = _DRAFT_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "unknown or expired draft job")
+    if job.get("status") in ("done", "error"):
+        _DRAFT_JOBS.pop(job_id, None)  # one-shot: free it once collected
+    return job
 
 
 @app.post("/systems/clarify")
