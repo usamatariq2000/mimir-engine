@@ -234,6 +234,16 @@ Known 7B quirk: an ambiguous operator reply ("the reads are fine") can flip a pe
 set in the UI — the model owns the patch; the deck's per-op toggle is a local edit that a later clarify
 turn may override. Verified by `python -m eval.commission_check` (13/13).
 
+## Credential recovery (added 2026-07-09)
+
+An expired/revoked token is recoverable WITHOUT re-coupling. `PATCH /systems/{id}/auth` rotates the
+vaulted credential in place (re-encrypt + swap; secret never returned; audited as `credential_rotated`).
+The executor tags a 401/403 tool result with `auth_error: true` + a reconnect hint — a clear signal
+the operator (or, later, the Credential Broker's auto-refresh) can act on, not a generic failure.
+Verified by `python -m eval.reauth_check` (4/4); intent harness still 9/9. This is the first slice of
+the Credential Broker (service-account login-recipe: AI discovers the login endpoint during
+commissioning, human confirms, code executes/refreshes deterministically).
+
 ## Next steps (Phase order)
 
 1. ~~Approval enforcement~~ DONE 2026-07-06 (deck shows the held card with Approve/Deny).
