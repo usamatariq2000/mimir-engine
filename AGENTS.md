@@ -45,10 +45,24 @@ reliable agentic systems on top of *any* model — including a small local one.
     config value. Upgrades and fallbacks are env changes, never code changes.
 12. **Grow the knowledge.** The system learns from use (memory distillation, execution
     learnings, human confirmation). It deepens over time; it is not frozen at build.
+13. **AI understands; code validates — never hard-code other people's conventions.** Anything
+    that VARIES across external APIs — how an HTTP method is spelled or abbreviated (DEL, remove,
+    destroy), path-param style (`:id`, `<id>`, `{id}`), naming schemes, which response field is
+    the token, what a domain term means — is UNDERSTANDING, and understanding is the model's job.
+    Code's job is the opposite: hold the small fixed set of things we can actually execute (the
+    HTTP methods, the vault auth schemes) and **validate the AI's normalized output against that
+    set**, then store it. Do NOT write regexes, alias maps, or keyword tables that try to guess or
+    translate a doc's conventions — that never scales, because every API is documented differently
+    (some clean, some messy). This platform ingests *all kinds* of APIs; the only global solution
+    is the model reading and normalizing, with code enforcing and persisting. **Heuristic:** if a
+    feature is drifting toward excessive branching to cope with input variety, that is the signal
+    to move the work into the model (a better prompt), not to add more code. Put the variety in the
+    prompt; keep code deterministic and convention-free.
 
 **Enforcement:** a change that touches the agent and does not (a) keep the harness green and
 (b) state which principles it upholds is incomplete. When in doubt, prefer a deterministic
-harness over a cleverer prompt.
+harness over a cleverer prompt. **Never reintroduce code that parses/guesses external-API
+conventions (see #13) — that has been explicitly rejected.**
 
 ### Deliberately NOT building (and why) — validated 2026-07-07
 

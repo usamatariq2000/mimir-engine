@@ -90,102 +90,108 @@ async def ingest_spec(spec_url: str) -> tuple[dict, list[dict]]:
     return spec, _tools_from_spec(spec)
 
 
-INFER_PROMPT = """You are converting human-written API documentation into a machine-readable
-operation list so an AI execution layer can call this API safely.
+INFER_PROMPT = """You are an expert at reading API documentation written in ANY style or convention —
+clean or messy, REST or RPC, terse or verbose, well-named or badly-named. Read the WHOLE document,
+understand what the API does, then list EVERY operation it describes. The understanding is yours to do;
+do not expect a rigid format in the source.
 
-Extract EVERY HTTP operation the documentation actually describes — no more, no less.
-Do not invent endpoints, parameters, or paths that are not in the text.
+For each operation, YOU normalize it into our canonical shape:
+- "method": the single closest HTTP method — exactly one of GET, POST, PUT, PATCH, DELETE. Translate
+  any wording or abbreviation yourself (DEL / remove / destroy / close → DELETE; fetch / list / read /
+  view → GET; create / submit / add → POST; edit / modify → PATCH or PUT). Never emit anything else.
+- "path": the request path, with EVERY path parameter written in {{curly}} form no matter how the docs
+  wrote it (":id", "<id>", "[id]", ":projectId" all become "{{id}}", "{{projectId}}"). Must start with "/".
+- "summary": under 8 words, plain language.
+
+Do not invent operations that aren't in the text. Include ALL of them even if the list is very long.
 
 Documentation:
 \"\"\"
 {doc}
 \"\"\"
 
-Respond with JSON only, exactly this shape:
+Respond with JSON only:
 {{
   "title": "short name for this API",
   "operations": [
-    {{
-      "method": "GET",
-      "path": "/orders/{{id}}",
-      "summary": "one sentence — what this operation does",
-      "parameters": [
-        {{"name": "id", "in": "path", "type": "string", "required": true, "description": "which order"}}
-      ]
-    }}
+    {{"method": "GET", "path": "/projects/{{id}}", "summary": "fetch a project"}},
+    {{"method": "DELETE", "path": "/projects/{{id}}", "summary": "remove a project"}}
   ]
-}}
+}}"""
 
-Rules: method must be one of GET, POST, PUT, PATCH, DELETE. path must start with '/'.
-'in' is one of path, query, body. Only list parameters the docs mention."""
-
+# The ONLY hard-coded knowledge is the set of HTTP methods we can execute. The AI does all the
+# understanding/normalization; code just VALIDATES its output against this saved set (Doctrine #13).
 _METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 
 
 def _tool_from_operation(op: dict) -> dict | None:
-    """Turn one inferred operation dict into a tool def, or None if malformed."""
+    """Validate one AI-normalized operation into a tool def, or None if it doesn't
+    match what we can execute. No convention-guessing here — the AI already produced a
+    canonical method + {curly} path; we only check it against the saved method set and
+    read the parameters the AI marked in the path."""
     method = str(op.get("method", "")).upper()
     path = str(op.get("path", ""))
     if method not in _METHODS or not path.startswith("/"):
         return None
-    props: dict = {}
-    required: list[str] = []
-    for p in op.get("parameters", []) or []:
-        name = p.get("name")
-        if not name:
-            continue
-        props[name] = {"type": p.get("type", "string"), "description": p.get("description", "")}
-        if p.get("required"):
-            required.append(name)
+    props = {name: {"type": "string", "description": ""} for name in re.findall(r"\{([^{}/]+)\}", path)}
     return {
-        "name": _tool_name(method.lower(), path, {}),  # no operationId → verb_noun
+        "name": _tool_name(method.lower(), path, {}),
         "method": method,
         "path": path,
         "description": op.get("summary", "") or "",
-        "parameters": {"type": "object", "properties": props, "required": sorted(set(required))},
+        "parameters": {"type": "object", "properties": props, "required": sorted(props)},
         "permission": "approval" if method.lower() in WRITE_METHODS else "auto",
     }
+
+
+def _salvage_ops(raw: str) -> list[dict]:
+    """Recover complete operation objects even when the overall JSON is truncated
+    (a long doc can overflow the token budget mid-array). Each operation is a flat
+    object, so we can parse them one at a time and keep the ones that survived."""
+    ops: list[dict] = []
+    for m in re.finditer(r"\{[^{}]+\}", raw or ""):
+        try:
+            o = json.loads(m.group())
+        except ValueError:
+            continue
+        if isinstance(o, dict) and o.get("method") and o.get("path"):
+            ops.append(o)
+    return ops
 
 
 async def infer_from_doc(doc: str) -> tuple[dict, list[dict]]:
     """Infer tool defs from free-text API docs. Returns (spec-like dict, tools).
 
-    Structured generation with a validate-and-repair contract — the model must
-    return a well-formed operation list or we discard it. No LLM / no usable
-    operations → empty tools, so the caller can refuse honestly (Doctrine #8)."""
+    Robust to big docs: a compact per-op shape + a high token budget, and if the JSON
+    is still truncated we SALVAGE the operations that completed rather than returning
+    nothing. No LLM / no usable operations → empty tools (caller refuses honestly, #8)."""
     if not (doc or "").strip() or not await llm.available():
         return {"info": {"title": "Undocumented system"}}, []
 
-    def _valid(obj):
-        if not isinstance(obj, dict):
-            return False, "top-level value must be a JSON object"
-        ops = obj.get("operations")
-        if not isinstance(ops, list) or not ops:
-            return False, "'operations' must be a non-empty array"
-        for i, op in enumerate(ops):
-            if not isinstance(op, dict):
-                return False, f"operations[{i}] must be an object"
-            if str(op.get("method", "")).upper() not in _METHODS:
-                return False, f"operations[{i}].method must be one of {sorted(_METHODS)}"
-            if not str(op.get("path", "")).startswith("/"):
-                return False, f"operations[{i}].path must start with '/'"
-        return True, ""
-
-    data = await llm.complete_json(
-        [{"role": "user", "content": INFER_PROMPT.format(doc=doc[:6000])}],
-        validate=_valid,
+    raw = await llm.complete(
+        [{"role": "user", "content": INFER_PROMPT.format(doc=doc[:8000])}],
         temperature=0.1,
-        max_tokens=1500,
+        max_tokens=4000,
+        response_format={"type": "json_object"},
     )
-    if data is None:  # never trust unvalidated output
-        return {"info": {"title": "Undocumented system"}}, []
+    title = "Undocumented system"
+    ops: list = []
+    obj = llm._extract_json(raw)
+    if isinstance(obj, dict) and isinstance(obj.get("operations"), list):
+        ops = obj["operations"]
+        title = obj.get("title") or title
+    if not ops:  # truncated / unparseable → salvage whatever completed
+        ops = _salvage_ops(raw or "")
 
-    raw_ops = data["operations"]
-    tools = [t for op in raw_ops if (t := _tool_from_operation(op))]
-    # ops the model surfaced but we couldn't parse into a callable tool — surfaced
-    # as a gap so the operator knows something was seen but dropped (no silent loss).
-    dropped = len(raw_ops) - len(tools)
-    spec = {"info": {"title": data.get("title") or "Undocumented system"}, "_dropped": dropped}
+    tools: list[dict] = []
+    seen: set = set()
+    for op in ops:
+        t = _tool_from_operation(op) if isinstance(op, dict) else None
+        if t and (t["method"], t["path"]) not in seen:
+            seen.add((t["method"], t["path"]))
+            tools.append(t)
+    dropped = max(0, len(ops) - len(tools))
+    spec = {"info": {"title": title}, "_dropped": dropped}
     return spec, tools
 
 
@@ -479,6 +485,8 @@ async def discover_login(base_url: str, doc: str, username: str, password: str,
 
 
 EVAL_PROMPT = """You are evaluating an API that has just been connected to an AI execution layer.
+Read the whole endpoint list and understand the SYSTEM as a whole — what it is for, what an agent can
+accomplish by combining endpoints, what's risky, and the domain vocabulary an operator would use.
 
 {context}API title: {title}
 Endpoints:
@@ -486,15 +494,14 @@ Endpoints:
 
 Respond with JSON only, exactly this shape:
 {{
-  "system_purpose": "one sentence — what this system is for",
-  "tools": {{"<tool_name>": "one sentence — what this specific operation does and when an agent should use it", ...}},
+  "system_purpose": "one or two sentences — what this system is for",
   "joint_capabilities": ["capability sentence combining 2+ endpoints", ...],
   "risks": ["one-sentence risk an operator should gate", ...],
   "glossary_suggestions": {{"<domain term an operator would say>": "<what it maps to in this system>"}}
 }}
-For glossary_suggestions: extract 2-6 business/domain terms an operator would naturally use that
-map to something concrete in this API (a status, a field, an action). Empty object if none are
-clearly implied. Do NOT invent terms the docs don't support."""
+Keep it concise: at most 6 joint_capabilities, 5 risks, 6 glossary terms — the ones that matter most,
+even if the API is large. For glossary_suggestions, only terms the docs actually support (empty if none).
+Do NOT list every endpoint back; describe the system, not each route."""
 
 
 def context_block(context: dict | None) -> str:
@@ -524,23 +531,29 @@ async def evaluate_capabilities(spec: dict, tools: list[dict], context: dict | N
         endpoints=endpoints,
     )
 
+    # Per-tool purposes are the summaries the AI already produced during inference —
+    # we reuse them rather than ask the model to re-describe every route (that output
+    # scales with the API size and truncates on large docs). The eval call stays small
+    # and fast: it reasons about the SYSTEM, not each endpoint.
+    tool_purposes = {t["name"]: (t["description"] or f"{t['method']} {t['path']}") for t in tools}
+
     if await llm.available():
         def _valid(obj):
             if not isinstance(obj, dict):
                 return False, "top-level value must be a JSON object"
-            if not isinstance(obj.get("system_purpose"), str):
+            if not isinstance(obj.get("system_purpose"), str) or not obj["system_purpose"].strip():
                 return False, "missing string field 'system_purpose'"
-            if not isinstance(obj.get("tools"), dict):
-                return False, "'tools' must be an object mapping tool name -> description"
             return True, ""
 
         data = await llm.complete_json(
             [{"role": "user", "content": prompt}],
             validate=_valid,
             temperature=0.2,
-            max_tokens=1200,
+            max_tokens=900,
+            repair_attempts=1,
         )
         if data is not None:  # validated by contract, not just "parsed and hoped"
+            data["tools"] = tool_purposes
             data.setdefault("joint_capabilities", [])
             data.setdefault("risks", [])
             gs = data.get("glossary_suggestions")
